@@ -71,20 +71,19 @@ BADCONT42	EQU 1
 DROPNORM42	EQU 1
 MEMBIT42	EQU 1
 /*
- * TX (QUEUE item 24, 2026-12-10 to 12-13, ab431 / bis431 / bis433 / long433 / relfix1 / rel991): the data path leaves
- * TXE0_WM1 at 0 after the frame read, as 784.2 (HWCWM1ZERO: with 2 the template engine stamped a stale sequence number on
- * 50-80 % of the frames); a PHY TX error does not abort the frame still on the air (HWCNOFAULTABORT: the abort wrote
- * TXE0_CTL 0 and reported the frame failed while the hardware kept sending it) and is served once (HWCERRONCE). The last
- * two only together: alone, each kept the ping loss or made sessions die. Under software CCMP (rel991-3) this release
- * answered 2995 of 3022 pings in 3 of 3 sessions (784.2 1008 of 1012; the release before it lost ~14 %).
- * Not here: DEBUGRETRY40 (up to 4 tries for a frame without its ACK). On this TX path it put the TX status reports out of
- * ring order ("Out of order TX status report") and the sessions died (rel991-1 / -2 / -3: 3 of 10 sessions fine); the
- * hardware-key test builds, whose hand-over differs, never showed it.
- * Open: about 3 % of sessions still stop receiving in the middle of a keyed frame (the type-2 hang, QUEUE item 24).
+ * TX (QUEUE item 24, 2026-12-10 to 12-13, relbis1-3): the data path leaves TXE0_WM1 at 0 after the frame read, as 784.2
+ * (HWCWM1ZERO: with 2 the template engine stamped a stale sequence number on 50-80 % of the frames, and a receiver drops
+ * a frame with a repeated sequence number as a duplicate). Under software CCMP this alone brings the ping loss from 11-14 %
+ * to about 1.3 % (6 of 6 sessions, no session death).
+ * Not here, test flags only:
+ * - HWCNOFAULTABORT + HWCERRONCE (no abort of a frame on the air at a PHY TX error, one serve per error): the ping fix of
+ *   the hardware-key test builds, but on this release's TX path, together with HWCWM1ZERO, they put the TX status reports
+ *   out of ring order ("Out of order TX status report") and sessions died (release 2e03252: 3 of 16 sessions); alone they
+ *   changed nothing here.
+ * - DEBUGRETRY40 (up to 4 tries for a frame without its ACK): the same out-of-order reports, far more often (7f039f3).
+ * Open: hardware-key test builds still stop receiving in the middle of a keyed frame in about 3 % of sessions (item 24).
  */
 HWCWM1ZERO	EQU 1
-HWCNOFAULTABORT	EQU 1
-HWCERRONCE	EQU 1
 IFNDEF DEBUGSTREAM42V
 DEBUGSTREAM42V	EQU 0
 ENDIF

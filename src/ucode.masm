@@ -704,17 +704,6 @@ IF COREREV >= 40
  * (0xFFFF written to 0x007, twice): left set, every later frame faults
  * (spec/tx.md); an underflow also sets the crypto engine 0x0170. */
 	jext	EOI(COND_TX_UNDERFLOW), tx_err40_uf
-IFDEF HWCERRONCE
-/* HWCERRONCE (test-only, item 27 storm; not with HWCSTATCLR, same word): once a PHY TX error was handled, the condition is not
- * served again until the next TX_DONE (flag 0x0BD7, cleared in tx_done; skipped dispatches counted in 0x0BD6). stat118: the
- * condition is still raised right after its acknowledgement at EVERY fault (1006 / 1006 in a storm) and clears only with a
- * completed transmission; re-entered at once it pins the PSM (stormtime115: no TX_NOW / TX_DONE, a fault every 1.4-5.5 us) */
-	je	[0x0BD7], 0x000, hwceo_s
-	jnext	COND_TX_PHYERR, tx_err40_out
-	add	[0x0BD6], 1, [0x0BD6]
-	jext	COND_TRUE, tx_err40_out
-hwceo_s:
-ENDIF
 	jext	EOI(COND_TX_PHYERR), tx_err40_phy
 	jext	COND_TRUE, tx_err40_out
 tx_err40_uf:
@@ -722,10 +711,6 @@ tx_err40_uf:
 	count(CNT_TXFUNFL)
 	jext	COND_TRUE, tx_err40
 tx_err40_phy:
-IFDEF HWCERRONCE
-	mov	1, TMP
-	or	TMP, 0x000, [0x0BD7]
-ENDIF
 	count(CNT_TXPHYERR)
 tx_err40:
 	HWCREC_EV(8)
@@ -748,21 +733,12 @@ tx_err40_clr:
 IFDEF DEBUGFAULTREPORT
 /* test-only: a fault during a queued send ends it: reported not ACKed, the engine stopped (on the chip a single fault
  * left TX_STATE at TX_SENDING without a TX_DONE and every later frame stayed unsent); 0x0BB5 such ends */
-IFDEF HWCNOFAULTABORT
-/* HWCNOFAULTABORT (test-only, item 27 storm): no abort of a frame on the air: recidle207 caught a fault 4 us after a queued frame's
- * TX_NOW (COND_TX_PHYERR still asserted, servable again after the previous TX_DONE): this branch wrote TXE0_CTL 0 and reported the
- * frame failed, the hardware kept sending it, its TX_DONE came 128 us later with TX_STATE already idle, a PHY error with it, and
- * five TX_DONEs later the first empty response. Here the fault is only counted (0x0BB5) and the frame's own TX_DONE ends it */
-	jne	TX_STATE, TX_SENDING, dbg_fr_d
-	add	[0x0BB5], 1, [0x0BB5]
-ELSE
 	jne	TX_STATE, TX_SENDING, dbg_fr_d
 	add	[0x0BB5], 1, [0x0BB5]
 	mov	0, TX_ACKED
 	mov	0, TX_BA
 	mov	0, SPR_TXE0_CTL
 	jext	COND_TRUE, tx_report40
-ENDIF
 dbg_fr_d:
 ENDIF
 tx_err40_out:
@@ -2302,10 +2278,6 @@ ENDIF
 tx_done:
 	HWCREC_EV(4)
 	RXOVL(0)
-IFDEF HWCERRONCE
-	mov	0, TMP
-	or	TMP, 0x000, [0x0BD7]
-ENDIF
 	EV0D(7)
 IF COREREV < 40
 /* the crypto engine back to RX once the frame is out (its TX_DONE) */

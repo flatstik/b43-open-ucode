@@ -8,7 +8,7 @@ An open, clean-room D11 microcode for Broadcom 802.11 MACs under the Linux [b43-
 
 | file | core | chip, as tested | instructions | md5 |
 |---|---|---|---|---|
-| `firmware/ucode42.fw` | corerev 42 | BCM4352 (RT-AC56U 5 GHz) | 985 | `29f1fc14534e1f36c960f3c04a2ad26e` |
+| `firmware/ucode42.fw` | corerev 42 | BCM4352 (RT-AC56U 5 GHz) | 981 | `721b8768d7013cf556d83f05f4616106` |
 | `firmware/ucode30.fw` | corerev 30 | BCM43217 (RT-AC56U 2.4 GHz) | 828 | `58e74575ae408d50e147c140bb9c83fb` |
 
 ## What works
@@ -18,17 +18,19 @@ An open, clean-room D11 microcode for Broadcom 802.11 MACs under the Linux [b43-
 - A-MPDU reception with Block Ack.
 - WPA2 with software CCMP (`nohwcrypt=1`).
 
-On the RT-AC56U's BCM4352, a WPA2 VHT80 AP run with a PC uploading and pinging every 50 ms:
-- this build answered 2995 of 3022 pings in 3 of 3 sessions of the first test;
-- 784.2 answered 1008 of 1012.
+On the RT-AC56U's BCM4352, WPA2 at VHT80 with software CCMP, a PC uploading and pinging every 50 ms, 7 sessions:
+- this build kept all 7 sessions and answered about 98 % of the pings;
+- the release before it lost 11-14 %;
+- 784.2 answers about 99.6 %.
+
+The fix is the sequence numbers. The old TX path left a template-engine word on, which stamped a stale sequence number on most frames, and receivers dropped them as duplicates.
 
 ## Known issues
 
 - With software CCMP this build is limited to about 40 Mbit/s up on VHT80 (784.2: about 44).
 - Hardware CCMP works only in test builds, not in this release.
 - In the hardware-CCMP test builds, about 3 % of sessions stop receiving in the middle of a keyed frame. 784.2 never does. This is being researched (b43-next#18).
-- With software CCMP, about 1 session in 6 still dies (2 of 12 on the rig so far): reception stalls with frames held in the RX FIFO, or b43-next logs "Out of order TX status report" and TX stops. The release before this one did not die that way but lost 11-14 % of the pings. Which of the three TX changes causes it is being bisected (b43-next#18).
-- A TX retry after a missing ACK is not in this release. On this TX path it made the out-of-order TX status reports much more frequent.
+- Now and then (1 of 7 sessions so far) b43-next logs "Out of order TX status report" and that session loses more pings. Builds with two more TX changes (no abort of a frame on the air after a PHY TX error, and a retry after a missing ACK) showed this much more often and lost whole sessions, so they are not in this release. Under investigation (b43-next#18).
 
 ## Use
 
