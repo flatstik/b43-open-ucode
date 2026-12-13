@@ -19,7 +19,7 @@ An open, clean-room D11 microcode for Broadcom 802.11 MACs under the Linux [b43-
 - WPA2 with software CCMP (`nohwcrypt=1`).
 
 On the RT-AC56U's BCM4352, a WPA2 VHT80 AP run with a PC uploading and pinging every 50 ms:
-- this build answered 2995 of 3022 pings, in 3 of 3 sessions;
+- this build answered 2995 of 3022 pings in 3 of 3 sessions of the first test;
 - 784.2 answered 1008 of 1012.
 
 ## Known issues
@@ -27,7 +27,8 @@ On the RT-AC56U's BCM4352, a WPA2 VHT80 AP run with a PC uploading and pinging e
 - With software CCMP this build is limited to about 40 Mbit/s up on VHT80 (784.2: about 44).
 - Hardware CCMP works only in test builds, not in this release.
 - In the hardware-CCMP test builds, about 3 % of sessions stop receiving in the middle of a keyed frame. 784.2 never does. This is being researched (b43-next#18).
-- A TX retry after a missing ACK is not in this release. On this TX path it put the TX status reports out of order.
+- With software CCMP, about 1 session in 6 still dies (2 of 12 on the rig so far): reception stalls with frames held in the RX FIFO, or b43-next logs "Out of order TX status report" and TX stops. The release before this one did not die that way but lost 11-14 % of the pings. Which of the three TX changes causes it is being bisected (b43-next#18).
+- A TX retry after a missing ACK is not in this release. On this TX path it made the out-of-order TX status reports much more frequent.
 
 ## Use
 
