@@ -18,8 +18,8 @@ An open, clean-room D11 microcode for Broadcom 802.11 MACs under the Linux [b43-
 - A-MPDU reception with Block Ack.
 - WPA2 with software CCMP (`nohwcrypt=1`).
 
-On the RT-AC56U's BCM4352, WPA2 at VHT80 with software CCMP, a PC uploading and pinging every 50 ms, 7 sessions:
-- this build kept all 7 sessions and answered about 98 % of the pings;
+On the RT-AC56U's BCM4352, WPA2 at VHT80 with software CCMP, a PC uploading and pinging every 50 ms, 14 sessions:
+- this build kept all 14 sessions; 11 answered 98-99 % of the pings, 3 lost 7 %, 32 % and 44 %; overall 93 %;
 - the release before it lost 11-14 %;
 - 784.2 answers about 99.6 %.
 
@@ -30,7 +30,7 @@ The fix is the sequence numbers. The old TX path left a template-engine word on,
 - With software CCMP this build is limited to about 40 Mbit/s up on VHT80 (784.2: about 44).
 - Hardware CCMP works only in test builds, not in this release.
 - In the hardware-CCMP test builds, about 3 % of sessions stop receiving in the middle of a keyed frame. 784.2 never does. This is being researched (b43-next#18).
-- Now and then (1 of 7 sessions so far) b43-next logs "Out of order TX status report" and that session loses more pings. Builds with two more TX changes (no abort of a frame on the air after a PHY TX error, and a retry after a missing ACK) showed this much more often and lost whole sessions, so they are not in this release. Under investigation (b43-next#18).
+- About 1 session in 5 loses many pings (3 of 14 so far: 7 %, 32 % and 44 %). Two of them logged "Out of order TX status report" in b43-next. Builds with two more TX changes (no abort of a frame on the air after a PHY TX error, and a retry after a missing ACK) showed this more often and lost whole sessions, so they are not in this release. Under investigation (b43-next#18).
 
 ## Use
 
