@@ -1,0 +1,3337 @@
+/*
+ *  Open D11 microcode for b43-next, arch 15 (core revisions 16 and later).
+ *
+ *  Written from ../spec/ (what b43-next writes and reads, what goes on the
+ *  air) and from OpenFWWF's structure; GPL-2.0, see COPYING.
+ *
+ *  Built per core revision: -DCOREREV=30 (N-PHY, 598 headers) or 42 (AC).
+ *
+ *  Stage 1: boot handshake, MAC suspend/enable, idle loop.
+ *  Stage 2: receive (spec/rx.md): push or drop, RX header, macstat counters.
+ */
+
+INCLUDE "rev42.inc"
+INCLUDE "spr.inc"
+INCLUDE "shm.inc"
+REC_FRZ	EQU 0x0BE6
+REC_TMP	EQU 0x0BE7
+HWCREC_EV MACRO id
+	EXITM <>
+	ENDM
+HWCSB2 MACRO n
+	EXITM <>
+	ENDM
+INCLUDE "cond.inc"
+; DEBUGSTREAM42V: the release value 0 for every core (rev42.inc sets it 0 from corerev 40); b43-masm evaluates both sides of
+; IF DEFINED(X) && (X AND n), so an undefined name there is an error rather than false
+IFNDEF DEBUGSTREAM42V
+DEBUGSTREAM42V EQU 0
+ENDIF
+LOG_CAT MACRO a, b
+	EXITM <a##b>
+	ENDM
+LOG_XCAT MACRO a, b
+	EXITM <LOG_CAT(a, b)>
+	ENDM
+FWLOG MACRO key, val
+	EXITM <>
+	ENDM
+RXOVL MACRO bit
+	EXITM <>
+	ENDM
+RXOVLCOUNT_BAD	EQU 1
+RXOVLCOUNT_GOOD	EQU 1
+LOGEV MACRO id, val
+	EXITM <>
+	ENDM
+
+IFNDEF COREREV
+COREREV	EQU 30
+ENDIF
+
+/* b43-next keys its TX/RX header formats on the revision (spec/rx.md,
+ * spec/tx.md): 0x0310 (784) selects the 598 format before core revision 40
+ * and the AC format from 40. */
+UCODE_REV	EQU 0x0310
+UCODE_PATCH	EQU 0x0002
+
+/* SHM_UCODESTAT values b43-next reads (b43.h B43_SHM_SH_UCODESTAT_*). */
+UCODESTAT_INIT	EQU 0x0001
+UCODESTAT_ACTIVE	EQU 0x0002
+UCODESTAT_SUSPEND	EQU 0x0003
+
+/* PSM setup the hardware needs (spec/rx.md section 4) */
+BRWK0_VAL	EQU 0x7360
+BRWK2_VAL	EQU 0x730F
+BRWK3_VAL	EQU 0x0257
+IF COREREV >= 40
+BRWK1_VAL	EQU 0x0001
+WEP_CTL_VAL	EQU 0x0150
+ELSE
+BRWK1_VAL	EQU 0x0000
+WEP_CTL_VAL	EQU 0x0700
+WEP50_SUSPENDED	EQU 0x0303
+WEP50_RUNNING	EQU 0x0300 /* 784.2 leaves 0x0300 (spec/rx.md section 4); OpenFWWF 0x0301 */
+ENDIF
+RXE_SUSPEND_BIT	EQU 2 /* SPR_RXE_FIFOCTL1 */
+/* SPR_RXE_FIFOCTL1 per frame (spec/rx.md section 5), written whole */
+FIFOCTL1_START	EQU 0x0040
+FIFOCTL1_BASE	EQU 0x20C0
+FIFOCTL1_ANALYSE	EQU 0x20C2
+FIFOCTL1_DROP_A	EQU 0x0014
+FIFOCTL1_DROP_B	EQU 0x0010
+IF COREREV >= 40
+FIFOCTL1_PUSH	EQU 0x20C3
+WEP_CTL_RX	EQU 0x0150
+WEP_CTL_TX40_A	EQU 0x0040 /* the crypto engine around a beacon from corerev 40 */
+WEP_CTL_TX40	EQU 0x0010
+WEP_CTL_TXERR40	EQU 0x0170 /* after a TX underflow, as 784.2 */
+PHY40_TXERR	EQU 0x007 /* AC-PHY: the TX error status, latched */
+PHY40_WRITE_TXERR	EQU 0x4007
+SHM_TXERR40	EQU [0x0B64] /* B43_SHM_SH_TXERR_AC784 (byte 0x16C8) */
+SHM_TXERR40_STATUS	EQU [0x0B65]
+SHM_TXERR40_FRAME	EQU [0x0B71]
+TXERR40_FRAME	EQU 0x0020
+ELSE
+FIFOCTL1_PUSH	EQU 0x20C1
+FIFOCTL1_DRAIN	EQU 0x2082
+FIFOCTL1_DRAIN_UNUSED	EQU 0 /* FIFOCTL1_ANALYSE without bit 6, mid-frame (spec/rx.md section 5) */
+RXE_0x48_VAL	EQU 0x0C02
+WEP50_RX	EQU 0x0300
+WEP_CTL_RX_A	EQU 0x8300
+WEP_CTL_RX	EQU 0x0300
+ENDIF
+RXE_0x54_PLCP	EQU 0x0006 /* held while a frame arrives */
+RXE_0x54_FRAME	EQU 0 /* ... and after the mark (0x05EA, 784.2's read-back: runs 1113-1125) */
+BRC_REC_IN_PROGRESS	EQU 6 /* SPR_BRC bits the ucode keeps for a reception */
+BRC_TX_ERROR	EQU 8
+BRC_NEED_BEACON	EQU 0 /* SPR_BRC bits around a beacon (OpenFWWF names; 12 784.2's) */
+BRC_CONTENTION	EQU 3
+BRC_FRAME_BURST	EQU 5
+BRC_BCN_BUSY	EQU 12
+FIFOCTL1_RX_SUSPEND	EQU 0x0004
+PUSH_WAIT_MAX	EQU 0x0200 /* rx_push_wait passes, ~10 us */
+MACCMD_PUSHED	EQU 0x0100 /* SPR_MAC_CMD after an RX push (784.2) */
+WEP_CTL_TX_SENT	EQU 0x0100
+WEP_CTL_IDLE_A	EQU 0x8700
+
+/* MACINTSTATUS bits (b43.h B43_IRQ_*) */
+IRQ_MAC_SUSPENDED	EQU 0x0001
+IRQ_BEACON	EQU 0x0002 /* a template is free for the host */
+IRQ_TBTT_INDI	EQU 0x0004
+IRQ_BEACON_TX_OK	EQU 0x0008
+
+/* Beacons (spec/beacon.md): two templates, valid in MACCMD bits 0 and 1 */
+MACCMD_BCN0	EQU 0x0001 /* the ucode clears a MACCMD bit by writing it */
+MACCMD_BCN1	EQU 0x0002
+TXE0_CTL_BEACON	EQU 0x4D95
+/* PHY TX control (b43-next xmit.h): word 0 in TXE0_PHY_CTL, word 1 in
+ * SPR_TXE0_0x14 (bandwidth in bits 0-2: 0 is 10 MHz, 2 is 20 MHz). The ucode
+ * replaces the antenna bits with the TX core mask (SHM 0x791) and sends a
+ * response at 20 MHz. */
+SPR_TXE0_PHY_CTL1	EQU SPR_TXE0_0x14
+PHY_CTL_DROP	EQU 0x3FC0 /* the antenna bits (the core mask goes there) and TX power bits 10-13 */
+SHM_TXCORES	EQU [0x791] /* TX core mask, bits 1:0 -> PHY_CTL bits 7:6 (spec/tx.md) */
+PHY_CTL1_BW20	EQU 0x0002
+PHY_ENC_OFDM	EQU 0x001 /* PHY TX control bits 1:0 */
+TXE0_CTL_IDLE	EQU 0x4000
+BCN0_TPL_PTR	EQU 0x001A /* 0x68 / 4 */
+BCN1_TPL_PTR	EQU 0x011A /* 0x468 / 4 */
+BCN40_READREQ	EQU 0x8580 /* | the template's index */
+BCN40_TPL_OFF	EQU 0x00D8 /* B43_SHM_SH_BT_BASE0_AC784 */
+BCN40_TS_LOC	EQU 0x0024 /* the TSF at template byte 12 + 24 */
+TXSERIAL_BEACON	EQU 0x8000
+CNT_TXBCNFRM	EQU [0x075]
+
+/* Receive (spec/rx.md section 1) */
+/* COND_RX_RAMATCH 0x60, COND_RX_BSSMATCH 0x66 (cond.inc): before revision 40 */
+IF COREREV >= 40
+/* the address lookup in the 64-row match table the host fills
+ * (b43_amt_write()): command 1, done in bit 0, then the match conditions */
+SPR_RXE_LOOKUP	EQU spr260
+SPR_RXE_LOOKUP_DONE	EQU spr271
+SPR_RXE_FRAMECNT	EQU spr293 /* PLCPs counted; bits 5..0 to RX header word 9 */
+COND_LK_RA_SELF	EQU 0x61
+COND_LK_TA_BSSID	EQU 0x62
+COND_LK_A3_BSSID	EQU 0x63
+RA_MATCH	EQU COND_LK_RA_SELF
+BSS_MATCH	EQU COND_LK_A3_BSSID
+COPY_LEAD	EQU 1 /* the copy starts a word after SPR 0x001 */
+RXHDR_WORDS	EQU 14
+RXHDR_MACSTAT1	EQU 0x0106
+ELSE
+RA_MATCH	EQU COND_RX_RAMATCH
+COND_RX_RAMATCH_SELF	EQU 0x61 /* our address while a frame arrives (BCM43217, spec/rx.md) */
+BSS_MATCH	EQU COND_RX_BSSMATCH
+COPY_LEAD	EQU 0
+RXHDR_WORDS	EQU 12
+RXHDR_MACSTAT1	EQU 0x0106
+ENDIF
+IF COREREV >= 40
+RXHDR_SHM	EQU 0x07E8 /* word address of the RX header we push (spec/rx.md) */
+HWCSNAP_K	EQU 1
+ELSE
+RXHDR_SHM	EQU 0x0766
+ENDIF
+RXSTAT_PLCP	EQU 12 /* SPR_RXE_0x1a: a valid PLCP is in */
+RXSTAT_DATA	EQU 13 /* SPR_RXE_0x1a: the frame still arrives */
+RXSTAT_COPIED	EQU 14 /* SPR_RXE_0x1a: the whole frame is in */
+ENC_FORMAT	EQU 10 /* SPR_RXE_ENCODING bits 10..12: 0 CCK, 1 OFDM */
+
+/* PHY register access (SPR_Ext_IHR_Address/Data): the address with the read
+ * command, the value then in the data register. */
+IF COREREV >= 40
+PHY_READ	EQU 0x6000
+ELSE
+PHY_READ	EQU 0x1000
+ENDIF
+RXHDR_MACSTAT0	EQU 0x8000
+
+/* The frame copy in shared memory, word offsets from SPR_RXE_Copy_Offset:
+ * a 6-byte PLCP, then the MPDU. */
+FR_FC	EQU (3 + COPY_LEAD)
+FC_TODS	EQU 8
+FC_FROMDS	EQU 9
+COND_TA_BSSID	EQU 0x62 /* the TA is the BSSID, on every arch15 core */
+FR_DUR	EQU (4 + COPY_LEAD)
+FR_ADDR1	EQU (5 + COPY_LEAD)
+FR_ADDR1P1	EQU (6 + COPY_LEAD)
+FR_ADDR1P2	EQU (7 + COPY_LEAD)
+FR_ADDR2	EQU (8 + COPY_LEAD)
+FR_ADDR2_1	EQU (9 + COPY_LEAD)
+FR_ADDR2_2	EQU (10 + COPY_LEAD)
+FR_BA_SSC	EQU (12 + COPY_LEAD) /* Block Ack: starting sequence control */
+FR_BA_BM0	EQU (13 + COPY_LEAD) /* its bitmap */
+FR_BA_BM1	EQU (14 + COPY_LEAD)
+FR_BA_BM2	EQU (15 + COPY_LEAD)
+FR_BA_BM3	EQU (16 + COPY_LEAD)
+
+/* The ACK (before core revision 40): 16 bytes of template RAM, PLCP and
+ * frame, with the template modification values over them (OpenFWWF's
+ * send_response). An OFDM PLCP at 6 Mb/s for 14 bytes: SIGNAL 0x01CB. */
+ACK_PLCP0	EQU 0x01CB
+ACK_FC	EQU 0x00D4
+CTS_FC	EQU 0x00C4
+RESP_TIME_6M	EQU 44 /* SIFS + a 14-byte response at 6 Mb/s, in us */
+ACK_BYTES	EQU 16
+BA_FC	EQU 0x0094 /* a compressed Block Ack */
+BA_BYTES	EQU 34 /* its PLCP and 28 bytes before the FCS */
+BA_TPL	EQU 0x0030 /* test-only: the BA in template RAM (free between b43's MAC/BSSID at 0x20 and the beacon at 0x68) */
+BA_TPL_HI	EQU 0x0040 /* its bytes 16-33 */
+TXE0_CTL_QUEUED	EQU 0x4C1D /* a queued frame's contention (spec/tx.md) */
+TXE0_CTL_TSF	EQU 0x0100 /* ... a probe response: the TSF inserted */
+TXE0_CTL_RESP	EQU 0x4021 /* an ACK or CTS */
+/* the response timer (spec/tx.md, the response timeout) */
+SPR_RSP_TIMER	EQU SPR_TSF_0x24
+SPR_RSP_TIMER_CTL	EQU SPR_TSF_0x2a
+RSP_TIMER_VAL	EQU 0x00F2
+RSP_TIMER_START	EQU 0x05E0
+ACK_WAIT_US	EQU 400 /* the wait ends by the TSF too (spec/tx.md) */
+TXE0_SEL_TEMPLATE	EQU 0x0826 /* TX_COUNT bytes of template RAM, then EOF */
+BRC_NEED_RESPONSE	EQU 1 /* SPR_BRC bit: COND_NEED_RESPONSEFR */
+
+/* The ACK on core revision 40+ (spec/tx.md): the PLCP from the response
+ * rate's block (b43_bsinit_ac(): its word address in the OFDM direct map at
+ * SHM word 0xE0 + rate), the frame in the TME values at the AC offsets, read
+ * out of FIFO 7 by the BMC and serialized. */
+RESP_RATE_6M	EQU 0xB
+OFDM_DIRECT_6M	EQU [0x0EB] /* SHM word 0xE0 + RESP_RATE_6M */
+OFDM_BASIC_6M	EQU [0x0FB] /* SHM word 0xF0 + RESP_RATE_6M: basic rate table */
+RATE_PHYCTL1	EQU 0x09 /* rate block word: PHY TX control word 1 */
+PHY_CTL_RSP_KEEP	EQU 0x003F /* ACKCTSPHYCTL bits kept for a response */
+RSP_TXPWR	EQU 0x00B /* PHY TX control bits 15:10 of a response (784.2) */
+PHY_CTL1_RSP	EQU 0x020 /* PHY control word 1 bit 5 of a response (784.2 on the chip) */
+ACK_PLCP_LEN14	EQU 0x01C0
+SPR_TXPLCP_A	EQU spr323
+SPR_TXPLCP_B	EQU spr324
+SPR_BMC_CMD	EQU spr0a4
+SPR_BMC_READREQ	EQU spr093
+SPR_BMC_READLEN	EQU spr095
+SPR_TXSERIAL_CTL	EQU spr320
+ACK40_FIFO	EQU 7
+ACK40_BYTES	EQU 10
+ACK40_READREQ	EQU 0x8580
+ACK40_WM0	EQU 0x07C0
+ACK40_PHY0_KEEP	EQU 0x01C4 /* of the beacon's word 0: the chains, bit 2 */
+ACK40_PHY0_OFDM	EQU 0x0001
+TXE0_CTL_GO40	EQU 0x4021
+TXSERIAL_GO	EQU 0x8001
+MACSTAT_RESPONSE	EQU 0x0002 /* RX header word 8: a response went out */
+
+/* Transmit before core revision 40 (spec/tx.md): b43-next's TX header
+ * (b43_txhdr, the 598 format, 118 bytes), its main PLCP the last 6 bytes. */
+TXH_BYTES	EQU 118
+/* A-MPDUs as one PPDU on corerev 30 (the AM_ code below); -DNOAMPDU30 builds
+ * the first-member-only path of before */
+IF COREREV < 40 && !DEFINED(NOAMPDU30) && !DEFINED(AMPDU30)
+AMPDU30	EQU 1
+ENDIF
+TXH_PLCP	EQU 112
+/* A-MPDU members after the first (spec/ampdu.md "On the chip"): the next
+ * member's header to its fallback PLCP's length goes to SHM AM_HDR, the rest
+ * of it is skipped to its PLCP */
+AM_HDR_BYTES	EQU 0x0AC0 /* SHM byte address of that copy */
+AM_HDR_MACCTL	EQU [0x0560] /* its MAC control word */
+AM_HDR_PLCPFB0	EQU [0x057B] /* its plcp_fb words (TXH_W_PLCPFB0/1) */
+AM_HDR_PLCPFB1	EQU [0x057C]
+AM_HDR_COPY	EQU 58 /* bytes: to the fallback PLCP's length */
+AM_HDR_SKIP	EQU 54 /* bytes from there to the PLCP (byte 112) */
+AM_MAX	EQU 64 /* members after the first, at most */
+AM_WAIT_US	EQU 3000 /* the longest wait for a member's end */
+AM_PRELOAD	EQU 0x24 /* header word: preload_size */
+AM_HOLD_US	EQU 2000 /* the longest preload hold: the FIFO may never get there */
+SPR_TXE0_FIFO_BYTES	EQU spr092 /* the bytes queued in the selected FIFO */
+TXH_COPY	EQU 88 /* the header up to min_m_bytes, to shared memory */
+TXHDR_SHM	EQU 0x0532 /* word address of that copy (spec/tx.md: 784.2's) */
+TXHDR_SHM_BYTES	EQU 0x0A64
+TXH_W_MACCTL	EQU 0 /* words of the copy */
+TXH_W_FC	EQU 2 /* the frame's frame control */
+TXH_W_PHYCTL	EQU 4
+TXH_W_PHYCTL1	EQU 5
+TXH_W_COOKIE	EQU 38
+TXH_MAC_ACK	EQU 0 /* mac_ctl bits */
+TXH_MAC_HWSEQ	EQU 4
+TXH_MAC_AMPDU	EQU 9 /* bits 10:9: A-MPDU first 1, middle 2, last (or only) 3 */
+TXH_MAC_SENDCTS	EQU 11 /* send a CTS-to-self first */
+TXH_MAC_SENDRTS	EQU 2 /* send an RTS first and wait for the CTS */
+TXH_RTS_BYTES	EQU 22 /* PLCP and RTS; the TXE adds the FCS */
+TX_CTS_WAIT	EQU 3 /* TX_CTS: the RTS is out, the CTS awaited */
+TXH_W_MACCTLHI	EQU 1
+TXH_MAC_RTS_SHORT	EQU 14 /* mac_ctl bit 30: the RTS/CTS's short preamble */
+TXH_W_FES	EQU 3 /* tx_fes_time_norm */
+TXH_W_PLCPFB0	EQU 27 /* plcp_fb at byte 54: its length field in bytes 55-56 */
+TXH_W_PLCPFB1	EQU 28
+TXH_W_MMLEN	EQU 31 /* mimo_modelen */
+TXH_W_PHYCTL1RTS	EQU 7 /* phy_ctl1_rts */
+TXH_W_EFT	EQU 10 /* extra_ft in the low byte: the RTS/CTS encoding in bits 3:2 */
+TXH_RTS_PLCP	EQU 88 /* rts_plcp, then rts_frame */
+TXH_CTS_BYTES	EQU 16 /* PLCP and CTS; the TXE adds the FCS */
+SEL_PHY_COUNT_EOF	EQU 0x26 /* TX_COUNT bytes to the PHY, then the frame's end */
+PHY_CTL_DROP_CTS	EQU 0x3FD3 /* PHY_CTL_DROP, the encoding and the preamble bit */
+PHY_ENC_HT	EQU 2
+RSP_TIMER_HT	EQU 0x00F7 /* 784.2 for an HT frame (vchip, capture 12) */
+TXE0_CTL_SIFS	EQU 0x4001 /* the frame SIFS after its CTS-to-self, no backoff */
+SEL_DST_REWIND	EQU 0x0 /* SPR_TXE0_SELECT: source FIFO << 8 | destination */
+SEL_DST_SHM	EQU 0x1
+SEL_DST_PHY	EQU 0x2
+SEL_DST_SKIP	EQU 0x3
+SEL_USE_COUNT	EQU 0x4
+SEL_COPY_SHM	EQU 0x5 /* SEL_USE_COUNT, SEL_DST_SHM */
+SEL_COPY_SKIP	EQU 0x7 /* SEL_USE_COUNT, SEL_DST_SKIP */
+FIFO_CMD_TAKE_OFF_BIT	EQU 13 /* SPR_TXE0_FIFO_CMD, with the FIFO << 8 */
+FIFO_CMD_PICK_BIT	EQU 14
+COND_TX_COPYING	EQU 0x2F
+COND_RX_RSPTMOUT	EQU 0x23 /* no response in time (OpenFWWF COND_TX_PMQ) */
+CNT_RXRSPTMOUT	EQU [0x09A]
+CNT_TXRTSFRM	EQU [0x071]
+/* Transmit on core revision 40+ (spec/tx.md) */
+SPR_AQM_RCVDBA0	EQU spr203
+SPR_AQM_RCVDBA1	EQU spr204
+SPR_AQM_RCVDBA2	EQU spr205
+SPR_AQM_RCVDBA3	EQU spr206
+SPR_AQM_BASSN	EQU spr207
+SPR_AQM_REFSN	EQU spr208
+SPR_AQM_CONSCNT	EQU spr21b
+SPR_AQM_FIFORDY	EQU spr21c
+SPR_BMC_READOFF	EQU spr094
+SPR_XMT_SHMADDR	EQU spr097
+SPR_MPDU_GO	EQU spr0b8
+MPDU_GO	EQU 0x000A
+BMC_AGGREGATE_BIT	EQU 9
+BMC_UPDATE_BA	EQU 0x0080 /* with the go bit, set by orx */
+BMC_GO_BIT	EQU 15
+BMC_CONSUME_BIT	EQU 8
+BMC_UPDATE_BA_BIT	EQU 7
+TXH40_COPY	EQU 36 /* header bytes to shared memory: through rate block 0's PLCP */
+TXH40_COPYREQ	EQU 0x8100 /* BMCReadReq: the next frame to hand over, from its start */
+TXH40_BYTES	EQU 0x007C /* the TX header after the offload header (b43_txhdr_ac) */
+TXH40_FRAMEREQ	EQU 0x8480 /* BMCReadReq: the frame handed over, past the header */
+TXH40_SCRATCH	EQU 0x0C94 /* shared memory (bytes) for that read's other side */
+TXH40_W_PHYCTL0	EQU 10 /* rate block 0: PHY TX control words 0-2, then the PLCP */
+TXH40_W_PHYCTL1	EQU 11
+TXH40_W_PHYCTL2	EQU 12
+TXH40_W_PLCP	EQU 13
+TXH40_W_PLCP1	EQU 14
+TXH40_W_PLCP2	EQU 15
+TXE0_CTL_QUEUED40	EQU 0x4001 /* the engine idle value with its contention bit */
+TXH40_W_MACLO	EQU 1 /* words of the copy (after the offload header) */
+TXH40_W_MACHI	EQU 2
+TXH40_W_COOKIE	EQU 6
+TXH40_W_SEQ	EQU 7
+TXH40_IACK	EQU 7 /* mac_ctl_lo bits */
+TXH40_AMPDU	EQU 6
+TXH40_ASEQ	EQU 11
+AMPDU_MAX	EQU 32
+STATUS40_PKG1	EQU 0x87
+STATUS40_PKG2	EQU 0x86
+/* EDCF (spec/timing.md): b43-next's 16-word block per queue from SHM byte
+ * 0x240, queue n for FIFO n (BK, BE, VI, VO) */
+EDCF_SHM	EQU 0x0120 /* its word address */
+EDCF_CWMIN	EQU 1 /* words of a block */
+EDCF_CWMAX	EQU 2
+EDCF_CWCUR	EQU 3
+/* Power save (spec/powersave.md): MACCTL HWPS and AWAKE, SPR_MAC_CTLHI bits */
+MACCTLHI_HWPS	EQU 9
+MACCTLHI_AWAKE	EQU 10
+UCODESTAT_SLEEP	EQU 0x0004
+TX_IDLE	EQU 0 /* TX_STATE */
+TX_WAIT_MEDIUM	EQU 1
+TX_SENDING	EQU 2
+TX_WAIT_ACK	EQU 3
+
+/* macstat counters, SHM words (Broadcom's d11.h macstat_t from word 0x70) */
+CNT_TXALLFRM	EQU [0x070]
+CNT_TXFUNFL	EQU [0x076]
+CNT_TXPHYERR	EQU [0x07F]
+CNT_TXCTSFRM	EQU [0x072]
+CNT_TXACKFRM	EQU [0x073]
+CNT_RXFRMTOOLONG	EQU [0x082]
+CNT_RXBADFCS	EQU [0x085]
+CNT_RXSTRT	EQU [0x088]
+CNT_RXDFRMUCASTMBSS	EQU [0x089]
+CNT_RXMFRMUCASTMBSS	EQU [0x08A]
+CNT_RXCFRMUCAST	EQU [0x08B]
+CNT_RXRTSUCAST	EQU [0x08C]
+CNT_RXCTSUCAST	EQU [0x08D]
+CNT_RXACKUCAST	EQU [0x08E]
+CNT_RXDFRMOCAST	EQU [0x08F]
+CNT_RXMFRMOCAST	EQU [0x090]
+CNT_RXCFRMOCAST	EQU [0x091]
+CNT_RXDFRMMCAST	EQU [0x094]
+CNT_RXMFRMMCAST	EQU [0x095]
+CNT_RXCFRMMCAST	EQU [0x096]
+CNT_RXBEACONMBSS	EQU [0x097]
+CNT_RXBEACONOBSS	EQU [0x099]
+CNT_RXBACK	EQU [0x0AA]
+
+/* SHM the host writes (b43.h, byte addresses) */
+SHM_CHANSPEC	EQU [0x050] /* B43_SHM_SH_CHAN */
+
+/* Registers */
+RX_TIME	EQU r10 /* TSF low word at the PLCP */
+RX_FC	EQU r11 /* frame control of the frame in the buffer */
+RX_TYPE	EQU r12 /* its type: 0 management, 1 control, 2 data */
+RX_SUBTYPE	EQU r13
+TMP	EQU r14
+T0	EQU r15
+RX_MACSTAT	EQU r16 /* RX header word 8 of the frame in the buffer */
+RESP_FC	EQU r17 /* the response to send: ACK_FC or CTS_FC */
+RESP_DUR	EQU r18
+TX_STATE	EQU r20
+TX_FIFO	EQU r21
+TX_TRIES	EQU r22
+TX_ACKED	EQU r23
+TX_RTSN	EQU r19 /* CTS-to-self sent for the frame (its status' RTS count) */
+TX_CTS	EQU r24 /* 0 none yet, 1 the CTS-to-self on the air, 2 sent */
+EV0D MACRO c
+	EXITM <>
+	ENDM
+HWC42_START MACRO n
+	EXITM <>
+	ENDM
+/* HWCSNAP42 (test-only): at the start SPR 0x1F1 ORed into SHM 0x0BB8 (784.2 takes its hardware path on bit 0, vchip), 0x244 / 0x21C
+ * last into 0x0BB9 / 0x0BBA (784.2 reads them, vchip) */
+HWC42_SNAP	EQU 1
+/* HWCMOVE150 (test-only): the per-frame WEP_CTL 0x0150 (no-crypto receive) moved from the stream step, am42_body and the completion to
+ * after the lookup, for unprotected frames only; a protected one gets 0x0155 there instead (784.2: 0 at the start, then one of the two) */
+HWC42_NOKEY MACRO n
+	LOCAL n
+	hwc42_s_##n:
+	ENDM
+/* HWCLATE42 (test-only, with HWCCMP42): the engine started after the address lookup (the key row known), as 784.2 starts it on the
+ * chip at FRAMELEN 0xA2 or later, instead of at the header */
+HWC42_EARLY MACRO n
+	EXITM <HWC42_START(n)>
+	ENDM
+HWC42_LATE MACRO n
+	EXITM <>
+	ENDM
+PDSNAP MACRO a
+	or SPR_TSF_WORD0, 0x000, [a]
+	or SPR_RXE_FRAMELEN, 0x000, [(a + 1)]
+	or SPR_RXE_FIFOCTL1, 0x000, [(a + 2)]
+	or SPR_RXE_0x1a, 0x000, [(a + 3)]
+	ENDM
+TX_SEQ	EQU r25 /* the sequence numbers the ucode assigns */
+TX_SEL	EQU r26 /* TX_FIFO << 8 */
+TX_N	EQU r27 /* MPDUs handed over (core revision 40+) */
+TX_BA	EQU r28 /* the response was a Block Ack */
+BA_SSN	EQU r29
+BA_BM0	EQU r30
+BA_BM1	EQU r31
+BA_BM2	EQU r32
+BA_BM3	EQU r33
+TX_STATUS_SEQ	EQU r34
+BCN_TPL	EQU r35 /* the template in use: 0 or 1 */
+BCN_STATE	EQU r36 /* 0 none, 1 waiting for the medium, 2 sending */
+R_AUXT	EQU r46 /* test-only */
+R_TXT	EQU r47 /* test-only */
+R_WIN	EQU r48 /* test-only */
+R_R6	EQU r49 /* test-only */
+AM_N	EQU r51 /* A-MPDU: members sent after the first */
+AM_T	EQU r52 /* its wait's start */
+AM_LIM	EQU r53
+AM_LAST	EQU r54 /* 1: it went out to its last member */
+AM_UFL	EQU r55 /* 1: a TX underflow since its status */
+AM_HOLD	EQU r56 /* when its preload hold began, 0 none */
+AM_KEEPHEAD	EQU r57 /* 1: the FIFO's head is not this A-MPDU's: no take-off at its status */
+RX_MATCH	EQU r50 /* the address match latched during a reception (pre-40) */
+RX_PADNEXT	EQU r0 /* pre-40: the last frame was pushed, so the RXE puts the next one 2 bytes on */
+BCN_PENDING	EQU r45 /* a TBTT came while a queued frame was on the air */
+COPY_MIN_US	EQU 3 /* the header copy's wait when condition 0x2F does not show */
+RX_SPIN_MAX_64US	EQU 0x180 /* 24.6 ms: the longest reception the PLCP handler follows */
+RSP_NOW_MAX_US	EQU 40 /* a response's TX_NOW waited for in the RX path */
+TX_SEND_MAX_64US	EQU 0x180 /* 24.6 ms: a queued frame without TX_DONE by then is ended (the longest at 1 Mb/s is ~18.7 ms) */
+AM42_MEMBER	EQU 0x0B78 /* AMPDURX42: the frame is an A-MPDU member after the first */
+AM42_MLEN	EQU 0x0B20 /* AMPDULEN42: the MPDU's length (and FCS) from SPR 0x02B at the gate, 0 none */
+AM42_FCSOK	EQU 0x0B1F /* AMPDULEN42: FCS good seen at the MPDU's end */
+AM42_AGG	EQU 0x0B10 /* AGG42: the frame in the RXE is an MPDU of an A-MPDU, taken member by member */
+PF42	EQU 0x0B7E /* PUSHFIRST42: the response's rsp_now is due after the push */
+AM42_PRE	EQU 0x0B11 /* AGG42: FIFOCTL1 after its lookup (0x0820 first, 0x1821 members) */
+AM42_RUN	EQU 0x0B12 /* AGG42: FIFOCTL1 while it comes in (0x0822 / 0x1822); | 1 pushes it */
+AM42_NTO	EQU 0x0B13 /* AGG42: MPDUs whose end did not come (test counter) */
+VHTGATEWAIT_US	EQU 20 /* VHTGATEWAIT42 */
+LASTWAIT_US	EQU 8 /* LASTWAIT42 */
+AM42_GATE	EQU 0x0BFF /* SPR 0x02B at a VHT PPDU's gate: bit 14 an S-MPDU (SMPDUACK42) */
+AM42_RCODE	EQU 0x0B0F /* RSPRATE42: the response rate code of the PPDU's first MPDU */
+/* AM42_TID / AM42_SSC / AM42_BA were 0x0B6B / 0x0B6C / 0x0B6E: inside b43-next's TX fault record (0x0B66-0x0B6E, written at every
+ * PHY TX error, TXREC42): a TX error between an A-MPDU's first MPDU and its Block Ack rewrote the BA's TID / SSN (2026-12-06) */
+AM42_TID	EQU 0x0B6B /* DEBUGRXBA42: the Block Ack's TID */
+AM42_SSC	EQU 0x0B6C /* DEBUGRXBA42: the Block Ack's starting sequence control */
+AM42_BM	EQU 0x0B08 /* its bitmap, 64 bits in words 0x0B08-0x0B0B */
+AM42_BA	EQU 0x0B6E /* 1: the response armed is a Block Ack */
+AM42_GRACE0	EQU 990 /* AGG42BAD: 10 us */
+AM42_NBAD	EQU 0x0B0E /* AGG42BAD: MPDUs with a bad FCS at the A-MPDU's start, before its first good one */
+AM42_NBA	EQU 0x0B6F /* Block Acks sent (test counter) */
+BC42_STEP	EQU 0x0BD0 /* BADCONT42: the member follows a bad one: FIFOCTL1 0x1824 / 0x1826 / 0x1822 */
+BC42_GOOD	EQU 0x0BD1 /* a good MPDU of this PPDU is in the Block Ack's bitmap */
+BC42_TA0	EQU 0x0BD2 /* the station's address from it */
+BC42_TA1	EQU 0x0BD3
+BC42_TA2	EQU 0x0BD8
+ST42_LEN	EQU 0x0BC0 /* STATICTO42: FRAMELEN the last time it moved, the TSF of it, MPDUs given up in a row */
+ST42_TSF	EQU 0x0BC1
+ST42_N	EQU 0x0BC2
+RX_INPROG	EQU r37 /* a PLCP came and its frame is not handled yet */
+RX_STREAM	EQU r39 /* corerev 30: the frame was released at its mark (spec/rx.md section 5) */
+RX_MARK_MAX_US	EQU 300 /* the longest wait for the mark after the PLCP */
+RX_HDR_BYTES	EQU 38 /* the drain once the 6-byte PLCP and 32 bytes are in */
+RX_HDR_MAX_US	EQU 400
+RX_COPY_MAX_US	EQU 50 /* the copy-status wait at the frame's end */
+STAT_CUR	EQU r43 /* the UCODESTAT last stored */
+RX_NSTRT	EQU r44 /* PLCPs not yet counted in CNT_RXSTRT */
+TX_END_TIME	EQU r38 /* TSF low word at the end of the frame waiting for its ACK */
+WATCHDOG	EQU r1 /* b43-next's watchdog (spec/tx.md section 1) */
+SHORT_RETRY_LIMIT	EQU r6 /* b43_set_retry_limits() */
+RX_TAIL_US	EQU 3 /* the last bytes reach the RX buffer after the end */
+RX_END_MAX_US	EQU 200 /* corerev 40+: the longest wait for the frame's end */
+RX_FCS_WAIT_US	EQU 10 /* the longest wait for the FCS verdict after the end */
+
+count MACRO c
+	EXITM <add	c, 1, c>
+	ENDM
+
+/* names from Broadcom's public d11.h */
+AUX_STEP1	EQU 0x00C4 /* txe_aux bits 2-3 stepped (spec/rx.md section 4) */
+AUX_STEP2	EQU 0x00C8
+AUX_STEP3	EQU 0x00CC
+AUX_STEP4	EQU 0x00C0
+PSM_PHY_HDR_CLKEN	EQU 0x0002
+PSM_CORECTL_PPAR	EQU 0x0020
+PSM_CORECTL_PPARS	EQU 0x2020
+BTCX_CTRL_VAL	EQU 0x0003 /* BTCX_CTRL_EN | BTCX_CTRL_SW */
+BTCX_TRANS_ANTSEL	EQU 0x0040
+
+.arch 15
+
+init:
+IF COREREV < 40
+	mov	0, RX_PADNEXT
+ENDIF
+	mov	0, SPR_GPIO_OUT
+	mov	0, SPR_PSM_0x4e
+	mov	0, SPR_PSM_0x0c
+/* psm_corectlsts (d11.h): PPAR, then PPAS (spec/rx.md, PSM setup) */
+	mov	PSM_CORECTL_PPAR, SPR_PSM_0x70
+	mov	PSM_CORECTL_PPARS, SPR_PSM_0x70
+/* the MAC's PHY clock on for the read below: 0x0002, MAC_PHY_CLOCK_EN (b43.h
+ * B43_PSM_HDR_*); bit 0 is MAC_PHY_RESET, which would undo the host's PHY
+ * init when the ucode is restarted after it (spec/rx.md section 4) */
+	mov	PSM_PHY_HDR_CLKEN, SPR_PHY_HDR_Parameter
+	mov	UCODESTAT_INIT, [SHM_UCODESTAT]
+	mov	UCODESTAT_INIT, STAT_CUR
+	mov	0, RX_NSTRT
+	mov	UCODE_REV, [SHM_UCODEREV]
+	mov	UCODE_PATCH, [SHM_UCODEPATCH]
+	mov	0, [SHM_UCODEDATE]
+	mov	0, [SHM_UCODETIME]
+	mov	RXHDR_SHM, SPR_BASE2
+	mov	TXHDR_SHM, SPR_BASE0
+	mov	TX_IDLE, TX_STATE
+	mov	0, RX_INPROG
+IFDEF AMPDU30
+	mov	0, AM_LAST
+	mov	0, AM_UFL
+	mov	0, AM_HOLD
+	mov	0, AM_KEEPHEAD
+ENDIF
+	mov	0, BCN_TPL
+	mov	0, BCN_STATE
+	mov	0, BCN_PENDING
+/* PHY register 0: the PHY's type in bits 11..8, its revision in 7..0 */
+	mov	PHY_READ, SPR_Ext_IHR_Address
+	srx	7, 0, SPR_Ext_IHR_Data, 0x000, [SHM_PHYVER]
+	srx	3, 8, SPR_Ext_IHR_Data, 0x000, [SHM_PHYTYPE]
+	mov	PSM_PHY_HDR_CLKEN, SPR_PHY_HDR_Parameter
+IF COREREV >= 40
+/* SPR 0x290 1, as 784.2's corerev 42 boot (vchip): without it the RXE takes
+ * the pushed header but nothing reaches the RX DMA ring (spec/rx.md) */
+	mov	1, spr290
+ENDIF
+	jext	COND_TRUE, mac_suspend
+
+/* The host waits for IRQ_MAC_SUSPENDED after clearing MACCTL_ENABLED
+ * (b43_mac_suspend()) and after starting the PSM (it then writes the
+ * initvals); the core runs again once it sets MACCTL_ENABLED. */
+mac_suspend:
+	RXOVL(6)
+	mov	IRQ_MAC_SUSPENDED, SPR_MAC_IRQLO
+	mov	UCODESTAT_SUSPEND, [SHM_UCODESTAT]
+	mov	UCODESTAT_SUSPEND, STAT_CUR
+IF COREREV < 40
+	mov	WEP50_SUSPENDED, SPR_WEP_0x50
+ENDIF
+wait_for_mac_enable:
+	jnext	COND_MACEN, wait_for_mac_enable
+	mov	UCODESTAT_ACTIVE, [SHM_UCODESTAT]
+	mov	UCODESTAT_ACTIVE, STAT_CUR
+IF COREREV < 40
+	mov	WEP50_RUNNING, SPR_WEP_0x50
+ENDIF
+	mov	WEP_CTL_VAL, SPR_WEP_CTL
+/* the coex block on under software control, its ANTSEL output driven */
+	mov	BTCX_CTRL_VAL, SPR_IFS_0x34
+	mov	BTCX_TRANS_ANTSEL, SPR_IFS_0x38
+/* txe_aux bits 2-3 stepped (spec/rx.md section 4), before corerev 40; from 40
+ * 784.2 leaves the initvals' value (0x0060) and with ours stepped to 0x00C0
+ * the PHY takes no frame (spec/tx.md) */
+IF COREREV < 40 && !DEFINED(DEBUGNOAUX)
+	mov	AUX_STEP1, SPR_TXE0_AUX
+	mov	AUX_STEP2, SPR_TXE0_AUX
+	mov	AUX_STEP3, SPR_TXE0_AUX
+	mov	AUX_STEP4, SPR_TXE0_AUX
+ENDIF
+	mov	0, SPR_BRC
+/* the condition latches cleared around the RXE suspend handshake, then the
+ * conditions that end a nap */
+	mov	0xFFFF, SPR_BRCL0
+	mov	0xFFFF, SPR_BRCL1
+	mov	0xFFFF, SPR_BRCL2
+	mov	0xFFFF, SPR_BRCL3
+	orx	0, RXE_SUSPEND_BIT, 0x001, SPR_RXE_FIFOCTL1, SPR_RXE_FIFOCTL1
+IFDEF DEBUGLOOKUPBOUND
+/* test-only: bounded (200 us, timeouts counted in 0x0B9D): a frame stalled before its first address (FRAMELEN 9
+ * with FIFOCTL1 0x0822) never finishes the lookup, and the unbounded wait hung the PSM (MAC suspend failed) */
+	or	SPR_TSF_WORD0, 0x000, T0
+wait_rxe_suspend:
+	jzx	0, RXE_SUSPEND_BIT, SPR_RXE_FIFOCTL1, 0x000, wait_rxe_suspend_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, wait_rxe_suspend
+	add	[0x0B9D], 1, [0x0B9D]
+wait_rxe_suspend_ok:
+ELSE
+wait_rxe_suspend:
+	jnzx	0, RXE_SUSPEND_BIT, SPR_RXE_FIFOCTL1, 0x000, wait_rxe_suspend
+ENDIF
+	mov	0, SPR_BRCL0
+	mov	0, SPR_BRCL1
+	mov	0, SPR_BRCL2
+	mov	0, SPR_BRCL3
+	mov	BRWK0_VAL, SPR_BRWK0
+	mov	BRWK1_VAL, SPR_BRWK1
+	mov	BRWK2_VAL, SPR_BRWK2
+	mov	BRWK3_VAL, SPR_BRWK3
+
+idle:
+	jnext	COND_MACEN, mac_suspend
+IF COREREV < 40
+/* A TX underflow (0x2B) or PHY TX error (0x2D) counted and the N-PHY's TX
+ * error latch (0x007, write 1s to clear) cleared twice, as 784.2 on corerev
+ * 30 (vchip): data to SPR 0x019, 0x2000 | register to SPR 0x018, then the
+ * register alone. Left set, the latch is the PHY debug word's bit 3, sticky
+ * to the next load (runs 940-948: 0x0108 after some transmission) */
+	jext	EOI(COND_TX_UNDERFLOW), dbg_te30_uf
+	jext	EOI(COND_TX_PHYERR), dbg_te30_phy
+	jext	COND_TRUE, dbg_te30_out
+dbg_te30_uf:
+IFDEF AMPDU30
+/* per FIFO, where b43-next reads them (SHM TXFUNFL + 2 * the FIFO), and
+ * noted for the A-MPDU status */
+	mov	1, AM_UFL
+	je	TX_FIFO, 0x001, tx_ufl_1
+	je	TX_FIFO, 0x002, tx_ufl_2
+	je	TX_FIFO, 0x003, tx_ufl_3
+	count(CNT_TXFUNFL)
+	jext	COND_TRUE, dbg_te30
+tx_ufl_1:
+	add	[0x077], 1, [0x077]
+	jext	COND_TRUE, dbg_te30
+tx_ufl_2:
+	add	[0x078], 1, [0x078]
+	jext	COND_TRUE, dbg_te30
+tx_ufl_3:
+	add	[0x079], 1, [0x079]
+	jext	COND_TRUE, dbg_te30
+ELSE
+	count(CNT_TXFUNFL)
+ENDIF
+	jext	COND_TRUE, dbg_te30
+dbg_te30_phy:
+	count(CNT_TXPHYERR)
+dbg_te30:
+	RXOVL(3)
+	mov	0xFFFF, SPR_Ext_IHR_Data
+	mov	0x2007, SPR_Ext_IHR_Address
+	mov	0x0007, SPR_Ext_IHR_Address
+	mov	0xFFFF, SPR_Ext_IHR_Data
+	mov	0x2007, SPR_Ext_IHR_Address
+	mov	0x0007, SPR_Ext_IHR_Address
+dbg_te30_out:
+ENDIF
+IF COREREV >= 40
+/* A TX underflow or PHY TX error, as 784.2 (vchip): counted, the first one
+ * into b43-next's fault record (B43_SHM_SH_TXERR_AC784: the PHY's TX error
+ * status AC-PHY 0x007, frame code 0x0020), and the PHY's latch cleared
+ * (0xFFFF written to 0x007, twice): left set, every later frame faults
+ * (spec/tx.md); an underflow also sets the crypto engine 0x0170. */
+	jext	EOI(COND_TX_UNDERFLOW), tx_err40_uf
+IFDEF HWCERRONCE
+/* HWCERRONCE (test-only, item 27 storm; not with HWCSTATCLR, same word): once a PHY TX error was handled, the condition is not
+ * served again until the next TX_DONE (flag 0x0BD7, cleared in tx_done; skipped dispatches counted in 0x0BD6). stat118: the
+ * condition is still raised right after its acknowledgement at EVERY fault (1006 / 1006 in a storm) and clears only with a
+ * completed transmission; re-entered at once it pins the PSM (stormtime115: no TX_NOW / TX_DONE, a fault every 1.4-5.5 us) */
+	je	[0x0BD7], 0x000, hwceo_s
+	jnext	COND_TX_PHYERR, tx_err40_out
+	add	[0x0BD6], 1, [0x0BD6]
+	jext	COND_TRUE, tx_err40_out
+hwceo_s:
+ENDIF
+	jext	EOI(COND_TX_PHYERR), tx_err40_phy
+	jext	COND_TRUE, tx_err40_out
+tx_err40_uf:
+	mov	WEP_CTL_TXERR40, SPR_WEP_CTL
+	count(CNT_TXFUNFL)
+	jext	COND_TRUE, tx_err40
+tx_err40_phy:
+IFDEF HWCERRONCE
+	mov	1, TMP
+	or	TMP, 0x000, [0x0BD7]
+ENDIF
+	count(CNT_TXPHYERR)
+tx_err40:
+	HWCREC_EV(8)
+	mov	PHY_READ, TMP
+	or	TMP, PHY40_TXERR, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	jne	SHM_TXERR40, 0x000, tx_err40_clr
+	or	SPR_Ext_IHR_Data, 0x000, SHM_TXERR40_STATUS
+	mov	TXERR40_FRAME, TMP
+	or	TMP, 0x000, SHM_TXERR40_FRAME
+	mov	1, TMP
+	or	TMP, 0x000, SHM_TXERR40
+tx_err40_clr:
+	mov	0xFFFF, SPR_Ext_IHR_Data
+	mov	PHY40_WRITE_TXERR, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	mov	0xFFFF, SPR_Ext_IHR_Data
+	mov	PHY40_WRITE_TXERR, SPR_Ext_IHR_Address
+	calls	phy40_wait
+IFDEF DEBUGFAULTREPORT
+/* test-only: a fault during a queued send ends it: reported not ACKed, the engine stopped (on the chip a single fault
+ * left TX_STATE at TX_SENDING without a TX_DONE and every later frame stayed unsent); 0x0BB5 such ends */
+IFDEF HWCNOFAULTABORT
+/* HWCNOFAULTABORT (test-only, item 27 storm): no abort of a frame on the air: recidle207 caught a fault 4 us after a queued frame's
+ * TX_NOW (COND_TX_PHYERR still asserted, servable again after the previous TX_DONE): this branch wrote TXE0_CTL 0 and reported the
+ * frame failed, the hardware kept sending it, its TX_DONE came 128 us later with TX_STATE already idle, a PHY error with it, and
+ * five TX_DONEs later the first empty response. Here the fault is only counted (0x0BB5) and the frame's own TX_DONE ends it */
+	jne	TX_STATE, TX_SENDING, dbg_fr_d
+	add	[0x0BB5], 1, [0x0BB5]
+ELSE
+	jne	TX_STATE, TX_SENDING, dbg_fr_d
+	add	[0x0BB5], 1, [0x0BB5]
+	mov	0, TX_ACKED
+	mov	0, TX_BA
+	mov	0, SPR_TXE0_CTL
+	jext	COND_TRUE, tx_report40
+ENDIF
+dbg_fr_d:
+ENDIF
+tx_err40_out:
+ENDIF
+/* asleep, for b43-next, while hardware power save is on and the host does
+ * not hold the core awake */
+	mov	UCODESTAT_ACTIVE, TMP
+	jzx	0, MACCTLHI_HWPS, SPR_MAC_CTLHI, 0x000, idle_stat
+	jnzx	0, MACCTLHI_AWAKE, SPR_MAC_CTLHI, 0x000, idle_stat
+	mov	UCODESTAT_SLEEP, TMP
+idle_stat:
+	mov	0, WATCHDOG
+/* no shared-memory access while a frame arrives: the RXE copies its start
+ * into shared memory and stalls while the PSM uses it (spec/rx.md) */
+	jne	RX_INPROG, 0x000, idle_conds
+	je	TMP, STAT_CUR, idle_flush
+	or	TMP, 0x000, STAT_CUR
+	or	TMP, 0x000, [SHM_UCODESTAT]
+idle_flush:
+	je	RX_NSTRT, 0x000, idle_conds
+	add	CNT_RXSTRT, RX_NSTRT, CNT_RXSTRT
+	mov	0, RX_NSTRT
+idle_conds:
+	jext	EOI(COND_RX_PLCP), rx_plcp
+	jext	EOI(COND_RX_COMPLETE), rx_complete
+	jext	EOI(COND_TX_NOW), tx_frame_now
+	jext	EOI(COND_TX_DONE), tx_done
+	jext	EOI(COND_TX_TBTTEXPIRE), bcn_tbtt
+/* both templates valid: the newer one goes in use, the other is freed */
+	and	SPR_MAC_CMD, 0x003, TMP
+	je	TMP, 0x003, bcn_swap
+	extcond_eoi_only(COND_TX_POWER)
+	extcond_eoi_only(COND_TX_UNDERFLOW)
+/* the events 784.2 acknowledges on every pass (spec/tx.md) */
+	extcond_eoi_only(COND_RX_BADPLCP)
+	extcond_eoi_only(COND_RX_WME8)
+	extcond_eoi_only(COND_RX_ATIMWINEND)
+	extcond_eoi_only(COND_TX_NAV)
+	extcond_eoi_only(COND_PHY0)
+	extcond_eoi_only(COND_PHY1)
+	extcond_eoi_only(COND_RADAR)
+	extcond_eoi_only(COND_PHY6)
+	extcond_eoi_only(EXTCOND(CONDREG_PHY, 9))
+	jne	RX_INPROG, 0x000, idle_nap
+IF COREREV < 40
+	je	BCN_PENDING, 0x000, idle_no_bcn
+	je	TX_STATE, TX_SENDING, idle_no_bcn
+	mov	0, BCN_PENDING
+	jext	COND_TRUE, bcn_start
+idle_no_bcn:
+	je	TX_STATE, TX_WAIT_ACK, tx_wait_ack
+	je	TX_STATE, TX_SENDING, tx_send_check
+	jne	TX_STATE, TX_IDLE, idle_nap
+	jne	BCN_STATE, 0x000, idle_nap
+	and	SPR_TXE0_FIFO_RDY, 0x00F, TMP
+	jne	TMP, 0x000, tx_prepare
+ELSE
+	je	TX_STATE, TX_WAIT_ACK, tx_wait_ack40
+IFDEF DEBUGMEDWD
+/* test-only: a handed-over frame whose TX_NOW has not come in 10 ms gets its contention re-armed (on the chip TX sat in
+ * TX_WAIT_MEDIUM for good after a hand-over that left AQM 0x214 at 0); 0x0BCA re-arms, 0x0BB8/9 the hand-over time */
+	jne	TX_STATE, TX_WAIT_MEDIUM, dbg_mw_d
+	sub	SPR_TSF_WORD1, [0x0BB9], TMP
+	jne	TMP, 0x000, dbg_mw_go
+	sub	SPR_TSF_WORD0, [0x0BB8], TMP
+	or	TMP, 0x000, R_WIN
+	mov	10000, TMP
+	jl	R_WIN, TMP, dbg_mw_d
+dbg_mw_go:
+	add	[0x0BCA], 1, [0x0BCA]
+	or	SPR_TSF_WORD0, 0x000, [0x0BB8]
+	or	SPR_TSF_WORD1, 0x000, [0x0BB9]
+	mov	0, SPR_TXE0_CTL
+	mov	TXE0_CTL_QUEUED40, SPR_TXE0_CTL
+dbg_mw_d:
+ENDIF
+	jne	TX_STATE, TX_IDLE, idle_nap
+	and	SPR_AQM_FIFORDY, 0x00F, TMP
+	jne	TMP, 0x000, tx_prepare40
+ENDIF
+idle_nap:
+	mov	0xFFFF, SPR_MAC_MAX_NAP
+/* test-only DEBUGNONAP: spin instead (a PLCP met at once, not after a wake-up) */
+	nap
+	jext	COND_TRUE, idle
+
+/* ---- receive ---------------------------------------------------------- */
+
+/* A new frame: the FCS condition of the one before acknowledged, and the RX
+ * FIFO command register cleared of its push or drop (the hardware keeps
+ * them; OpenFWWF writes it at each PLCP too). */
+rx_plcp:
+	HWCREC_EV(1)
+IF (DEFINED(PUSHFIRST42) || DEFINED(RXRESET42) || DEFINED(HWCPF42)) && COREREV >= 40
+	mov	0, [PF42]
+ENDIF
+IF DEFINED(AGG42) && COREREV >= 40
+	mov	0, [AM42_AGG]
+	mov	0, [AM42_MEMBER]
+ENDIF
+IF DEFINED(DEBUGPUSHSTREAMED) || DEFINED(DEBUGSTREAMLOOKUP)
+	mov	0, [0x0B7A]
+ENDIF
+	EV0D(1)
+	extcond_eoi_only(COND_RX_FCS_GOOD)
+/* the RX FIFO in its start state for the whole frame (spec/rx.md section 5) */
+IF COREREV >= 40
+	mov	0, SPR_WEP_CTL
+ELSE
+	mov	RXE_0x48_VAL, SPR_RXE_0x48
+ENDIF
+	mov	RXE_0x54_PLCP, SPR_RXE_0x54
+	mov	FIFOCTL1_START, SPR_RXE_FIFOCTL1
+IF DEFINED(DEBUGCRYPTOLEN) && COREREV >= 40
+/* test-only: the crypto engine's frame length (0x1E3) from the PLCP at a frame's start, as 784.2 (vchip: the PLCP copy's
+ * length field, 88 for an 88-byte frame); ours never wrote it and on the chip the RX length came short by 4-16 bytes
+ * and our TX underflowed. OFDM: SIGNAL bits 5-16. */
+	srx	2, ENC_FORMAT, SPR_RXE_ENCODING, 0x000, R_WIN
+	je	R_WIN, 0x001, dbg_cl_go
+	jne	R_WIN, 0x002, dbg_cl_done
+dbg_cl_go:
+/* the PLCP in shared memory first: SPR 0x00C bit 2 (784.2 reads 0x0006 there, ~1.5 us after the start), <= 10 us */
+	or	SPR_TSF_WORD0, 0x000, T0
+dbg_cl_w:
+	jnzx	0, 2, spr00c, 0x000, dbg_cl_in
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 10, dbg_cl_w
+	jext	COND_TRUE, dbg_cl_done
+dbg_cl_in:
+	je	R_WIN, 0x002, dbg_cl_ht
+	srx	10, 5, [0x078D], 0x000, TMP
+	orx	0, 11, [0x078E], TMP, TMP
+	jext	COND_TRUE, dbg_cl_set
+dbg_cl_ht:
+/* HT: HT-SIG1's length, PLCP bytes 1 and 2 (784.2 wrote 0x0404 for a 1028-byte HT frame in vchip) */
+	srx	7, 8, [0x078D], 0x000, TMP
+	orx	7, 8, [0x078E], TMP, TMP
+dbg_cl_set:
+	or	TMP, 0x000, spr1e3
+IFDEF DEBUGSTREAMLONG
+	or	TMP, 0x000, [0x0BCE]
+ENDIF
+dbg_cl_done:
+ENDIF
+	mov	1, RX_INPROG
+	or	SPR_TSF_0x3e, 0x000, RX_TIME
+	add	RX_NSTRT, 1, RX_NSTRT
+IF DEFINED(MARKLATE42) && COREREV >= 40
+/* test-only: FRAMELEN already past the mark (6) when the PLCP is taken (a fast frame, or the PSM busy at the PLCP):
+ * on the chip the mark then raises no COND_RX_COMPLETE and the frame waits for the next PLCP (run 2208: 7168 PLCPs
+ * with the frame before unhandled, ~12%, the phone at MCS 15 losing 14-17%): go on to the mark's work at once.
+ * Counted in 0x0BFD */
+	jl	SPR_RXE_FRAMELEN, RXE_0x54_PLCP, rx_ml42_n
+/* this is the mark's work: its COND_RX_COMPLETE, if it came, is consumed here (left raised, an A-MPDU's first MPDU
+ * took it for its end: vchip) */
+	extcond_eoi_only(COND_RX_COMPLETE)
+	jext	COND_TRUE, rx_complete
+rx_ml42_n:
+IF DEFINED(MARKPOLL42) && COREREV >= 40
+/* test-only: FRAMELEN is still under the mark (6) at the PLCP: polled for up to MARKPOLL42 us (0: counted only), then the mark's work at once as
+ * MARKLATE42 (counters with DEBUGMARKPOLLCNT); a frame left to the mark's event is sometimes never taken (FRAMELEN 6 through a whole 2 ms frame, ~10-15% of the 6 Mb/s frames,
+ * default traces). 0x0BD4 polls that came through, 0x0BD5 that ran out, 0x0BD6 PLCPs, 0x0BD7 PLCPs with the frame before unhandled (RX_INPROG) */
+	or	SPR_TSF_WORD0, 0x000, T0
+IF MARKPOLL42 > 0
+rx_mp42_l:
+	jl	SPR_RXE_FRAMELEN, RXE_0x54_PLCP, rx_mp42_w
+	extcond_eoi_only(COND_RX_COMPLETE)
+	jext	COND_TRUE, rx_complete
+rx_mp42_w:
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, MARKPOLL42, rx_mp42_l
+ENDIF
+ENDIF
+ENDIF
+IF COREREV < 40
+/* SPR 0x02A is a mark (spec/rx.md section 5): COND_RX_COMPLETE comes once
+ * FRAMELEN reaches it and the RXE holds the frame until its EOI. Acknowledged,
+ * the frame streams; ~38 bytes in the crypto engine is set for RX and the RX
+ * buffer drained into the FIFO (FIFOCTL1 without bit 6, which would restart
+ * the copy). No mark within RX_MARK_MAX_US: the frame stays held and is
+ * handled at its end as before. */
+	mov	0, RX_STREAM
+	or	SPR_TSF_WORD0, 0x000, T0
+rx_mark_wait:
+	jext	EOI(COND_RX_COMPLETE), rx_mark
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, RX_MARK_MAX_US, rx_mark_wait
+	FWLOG(1, SPR_RXE_FRAMELEN)
+	jext	COND_TRUE, rx_mark_done
+rx_mark:
+	LOGEV(3, SPR_RXE_0x4e)
+	orx	0, BRC_REC_IN_PROGRESS, 0x001, SPR_BRC, SPR_BRC
+/* SPR 0x02A after the mark (test-only DEBUGMARKVAL / DEBUGMARKLEN, runs
+ * 1113-1125: 784.2 reads back 0x05EA, a byte threshold for the next mark;
+ * 0x05EA cut the PC's MCS 7 bad FCS to ~1% but lost frames over 1514 bytes) */
+	mov	RXE_0x54_FRAME, SPR_RXE_0x54
+	mov	FIFOCTL1_BASE, SPR_RXE_FIFOCTL1
+	LOGEV(4, SPR_RXE_0x4e)
+	or	SPR_TSF_WORD0, 0x000, T0
+rx_hdr_wait:
+	jge	SPR_RXE_FRAMELEN, RX_HDR_BYTES, rx_hdr_in
+	jext	COND_RX_COMPLETE, rx_hdr_in
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, RX_HDR_MAX_US, rx_hdr_wait
+rx_hdr_in:
+	LOGEV(6, SPR_RXE_0x4e)
+	mov	WEP_CTL_RX_A, SPR_WEP_CTL
+	mov	WEP_CTL_RX, SPR_WEP_CTL
+	mov	FIFOCTL1_DRAIN, SPR_RXE_FIFOCTL1
+	mov	1, RX_STREAM
+rx_mark_done:
+ENDIF
+IF COREREV < 40
+	mov	0, RX_MATCH
+ENDIF
+	jext	COND_TRUE, idle
+
+/* A frame is in the RX buffer: judge it, then push it to the host with an RX
+ * header or drop it (spec/rx.md section 3). */
+/* The hardware raises the condition again after a frame is gone (OpenFWWF
+ * tells a reception from that by its REC_IN_PROGRESS flag): only a frame
+ * whose PLCP came is handled. */
+rx_complete:
+	HWCREC_EV(3)
+	EV0D(2)
+	je	RX_INPROG, 0x000, idle
+	mov	0, RX_INPROG
+/* the condition can come while the frame still arrives (spec/rx.md
+ * section 5): its end is SPR_RXE_0x1a bit 13 clear (corerev 30 and 42) */
+IF COREREV < 40
+rx_end_wait:
+	jnzx	0, RXSTAT_DATA, SPR_RXE_0x1a, 0x000, rx_end_wait
+ELSE
+IFDEF DEBUGSTREAM42B
+IFDEF DEBUGSTREAMLONG
+/* test-only: only frames whose PLCP length (0x0BCE, from DEBUGCRYPTOLEN) is over 900 bytes stream; the others keep
+ * the held path, so the station stays associated and a long frame can be traced */
+IFDEF DEBUGGATEMARK
+/* test-only: the gate's length taken again here, at the mark (all 6 PLCP bytes in), from the PLCP copy as
+ * DEBUGCRYPTOLEN: OFDM SIGNAL bits 5-16, HT HT-SIG1 bytes 1-2; other formats 0 (held) */
+	mov	0, TMP
+	srx	2, ENC_FORMAT, SPR_RXE_ENCODING, 0x000, R_WIN
+	je	R_WIN, 0x002, dbg_gm_ht
+IF DEFINED(VHTAGG42) && COREREV >= 40
+/* a VHT PPDU (format 3) is always an A-MPDU; 784.2 drives the RXE for it member by member as for HT (run 2441, MMIO matrix with
+ * a VHT80 client: mark 0x05EA, FIFOCTL1 0x0822 / 0x0821 / 0x1822 / 0x1823): taken so when SPR 0x02B shows the first MPDU's length at
+ * the mark; one that does not streams */
+	jne	R_WIN, 0x003, rx_va42_n
+IFDEF VHTBWGATE
+/* only a PPDU no wider than the channel (VHT SIG-A1's bandwidth bits 0..1, 0 / 1 / 2 / 3 for 20 / 40 / 80 / 160 MHz, against the
+ * driver's chanspec word, bits 11..13, 2 / 3 / 4 for 20 / 40 / 80): a wider one is another network's, it cannot be decoded, and an
+ * HT20 AP must not wait for it (runs 2447-2452: 38.3 against 44.9 Mbit/s on HT20) */
+	srx	2, 11, SHM_CHANSPEC, 0x000, TMP
+	sub	TMP, 2, TMP
+	srx	1, 0, [0x078D], 0x000, T0
+	jg	T0, TMP, rx_va42_n
+ENDIF
+	or	SPR_RXE_0x56, 0x000, R_WIN
+IF DEFINED(DEBUGSMPDU42) || DEFINED(SMPDUACK42)
+	or	R_WIN, 0x000, [AM42_GATE]
+ENDIF
+	jnzx	0, 15, R_WIN, 0x000, rx_va42_s
+	jext	COND_TRUE, am42_first
+rx_va42_s:
+	mov	0x0FFF, TMP
+	jext	COND_TRUE, dbg_gm_set
+rx_va42_n:
+ENDIF
+	jne	R_WIN, 0x001, dbg_gm_set
+	srx	10, 5, [0x078D], 0x000, TMP
+	orx	0, 11, [0x078E], TMP, TMP
+	jext	COND_TRUE, dbg_gm_set
+dbg_gm_ht:
+	srx	7, 8, [0x078D], 0x000, TMP
+	orx	7, 8, [0x078E], TMP, TMP
+IF DEFINED(AGG42) && COREREV >= 40
+/* test-only: an A-MPDU (HT-SIG2's aggregation bit) whose first MPDU's length SPR 0x02B shows at the mark (bit 15
+ * clear): taken member by member as 784.2 drives the RXE (run 2176 on the chip, vchip) */
+	jzx	0, 11, [0x078E], 0x000, am42g_n
+	or	SPR_RXE_0x56, 0x000, R_WIN
+	jnzx	0, 15, R_WIN, 0x000, am42g_n
+	jext	COND_TRUE, am42_first
+am42g_n:
+ENDIF
+dbg_gm_set:
+	or	TMP, 0x000, [0x0BCE]
+ENDIF
+HWCSTREAMMIN	EQU 900
+/* HWCSTREAMMIN (test-only below 900): the shortest frame given the stream step; 784.2 gives every frame the same steps (vchip: an 80-byte
+ * QoS frame padded and keyed at its header as a long one), ours only frames over 900 bytes (since the early wedge, runs 1971-1976) */
+	mov	HWCSTREAMMIN, TMP
+	jl	[0x0BCE], TMP, dbg_s42_end
+ENDIF
+/* test-only: corerev 30's whole sequence (spec/rx.md): at the mark SPR 0x02A 0 and FIFOCTL1 0x20C0 (the frame streams),
+ * 38 bytes in the crypto engine for reception and FIFOCTL1 0x2082 (drains the RX buffer), no 0x20C0 / 0x20C2 / crypto
+ * write again at the end (R_R6 1) */
+IFDEF DEBUGMARKBRC
+/* test-only: SPR_BRC bits 6 and 8 (0x0140) before the mark's writes, as 784.2 (vchip; the chip reads BRC 0x0142 by
+ * the first pass after its mark): under ours the RXE holds FRAMELEN at 6 after the mark write at MCS 7 */
+	orx	0, BRC_REC_IN_PROGRESS, 0x001, SPR_BRC, SPR_BRC
+	orx	0, BRC_TX_ERROR, 0x001, SPR_BRC, SPR_BRC
+ENDIF
+	mov	RXE_0x54_FRAME, SPR_RXE_0x54
+IF (DEFINED(DEBUGSTREAM42V) && ((DEBUGSTREAM42V) & 8)) || DEFINED(HWCFC20E0)
+/* V 8: the padded form, as 784.2's read-backs on the chip (0x0822 ~38 bytes in: bits 5 and 1): 0x20E0 here (HWCFC20E0, test-only, item 27) */
+	mov	0x20E0, TMP
+	or	TMP, 0x000, SPR_RXE_FIFOCTL1
+ELSE
+	mov	FIFOCTL1_BASE, SPR_RXE_FIFOCTL1
+ENDIF
+/* DEBUGNOMARK0 / DEBUGNOMARKFC (test-only): without the mark's SPR 0x02A / FIFOCTL1 write, to find which one makes the
+ * RXE hold FRAMELEN at 6 under ours (784.2's FRAMELEN climbs from the mark with FIFOCTL1 0x0800) */
+	or	SPR_TSF_WORD0, 0x000, T0
+dbg_s42_w:
+	jge	SPR_RXE_FRAMELEN, RX_HDR_BYTES, dbg_s42_in
+IF DEFINED(DEBUGSTREAM42V) && ((DEBUGSTREAM42V) & 32)
+/* V 32: also on the next receive event (784.2's second step comes on it in vchip; for a frame shorter than 38 bytes
+ * that is its end, which the FRAMELEN wait only met at the timeout) */
+	jext	COND_RX_COMPLETE, dbg_s42_in
+ENDIF
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 60, dbg_s42_w
+dbg_s42_in:
+IF DEFINED(DEBUGPUSHSTREAMED) || DEFINED(DEBUGSTREAMLOOKUP)
+	mov	1, [0x0B7A]
+ENDIF
+IF DEFINED(DEBUGSTREAM42V) && ((DEBUGSTREAM42V) & 128)
+/* V 128: 784.2's second step as vchip shows it: FIFOCTL1 0x20C0 again first (then WEP_CTL, the FIFOCTL1 step, and
+ * SPR_BRC's need-response bit below: 0x0142) */
+	mov	0x20C0, TMP
+	or	TMP, 0x000, SPR_RXE_FIFOCTL1
+ENDIF
+IF DEFINED(DEBUGSTREAM42V) && ((DEBUGSTREAM42V) & 64)
+/* V 64: WEP_CTL 0x0050 at the second step, 784.2's read-back on the chip from ~0x26 bytes (ours wrote 0x0150) */
+	mov	0x0050, SPR_WEP_CTL
+ELSEIF !DEFINED(DEBUGSTREAM42V) || !((DEBUGSTREAM42V) & 1)
+	mov	WEP_CTL_RX, SPR_WEP_CTL
+ENDIF
+	HWC42_EARLY(1)
+IF DEFINED(DEBUGSTREAM42V) && (((DEBUGSTREAM42V) & 8) || ((DEBUGSTREAM42V) & 16))
+/* V 16: 0x20C0 at the mark (784.2 reads 0x0800 there on frames to us), 0x20E2 at 38 bytes (it reads 0x0822) */
+	mov	0x20E2, TMP
+ELSEIF DEFINED(DEBUGSTREAM42V) && ((DEBUGSTREAM42V) & 2)
+	mov	0x20C2, TMP
+ELSE
+	mov	0x2082, TMP
+ENDIF
+	or	TMP, 0x000, SPR_RXE_FIFOCTL1
+IF DEFINED(DEBUGSTREAM42V) && ((DEBUGSTREAM42V) & 128)
+	orx	0, BRC_NEED_RESPONSE, 0x001, SPR_BRC, SPR_BRC
+ENDIF
+IFDEF DEBUGSTREAMLOOKUP
+/* test-only: a streamed frame's address lookup here, once its MAC header is in (FRAMELEN 0x20, bounded 20 us), as
+ * 784.2 issues SPR 0x260 = 1 at its second step (vchip); the result latched in SHM 0x0B75 (1: RA ours). At the frame's
+ * end, after the release, our lookup found no match and every streamed frame went to rx_other_station (runs 2111-2112) */
+	or	SPR_TSF_WORD0, 0x000, T0
+IFNDEF DEBUGSLBOUND
+DEBUGSLBOUND	EQU 20
+ENDIF
+/* the bound covers the header at the lowest rates: 26 bytes at 6 Mbit/s take ~35 us (20 failed every slow frame) */
+dbg_sl_w:
+	jge	SPR_RXE_FRAMELEN, 0x020, dbg_sl_go
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, DEBUGSLBOUND, dbg_sl_w
+dbg_sl_go:
+	HWCSB2(2)
+	mov	0x0001, SPR_RXE_LOOKUP
+	or	SPR_TSF_WORD0, 0x000, T0
+dbg_sl_w2:
+	jnzx	0, 0, SPR_RXE_LOOKUP_DONE, 0x000, dbg_sl_d
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 20, dbg_sl_w2
+dbg_sl_d:
+	mov	0, [0x0B75]
+	jnext	RA_MATCH, dbg_sl_n
+	mov	1, [0x0B75]
+	add	[0x0B76], 1, [0x0B76]
+dbg_sl_n:
+ENDIF
+IF !DEFINED(DEBUGSTREAM42V) || !((DEBUGSTREAM42V) & 4)
+	mov	1, R_R6
+ENDIF
+IFDEF DEBUGSTREAMLONG
+dbg_s42_end:
+	mov	0, TMP
+	or	TMP, 0x000, [0x0BCE]
+ENDIF
+ENDIF
+/* bounded from corerev 40: on the BCM4352 the bit can stay set */
+IFDEF DEBUGSTREAMEND
+/* test-only: a streamed frame (R_R6) skips this wait; its end is rx_complete_wait's bit 14 (on the chip bit 13 stays
+ * set through a streamed frame and after it); the held path keeps RX_END_MAX_US */
+	jne	R_R6, 0x000, rx_end_done
+ENDIF
+	or	SPR_TSF_WORD0, 0x000, T0
+rx_end_wait:
+	jzx	0, RXSTAT_DATA, SPR_RXE_0x1a, 0x000, rx_end_done
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, RX_END_MAX_US, rx_end_wait
+rx_end_done:
+ENDIF
+IF COREREV < 40
+ENDIF
+/* only now the FIFO leaves its start state and the crypto engine is set */
+	orx	0, BRC_REC_IN_PROGRESS, 0x001, SPR_BRC, SPR_BRC
+	orx	0, BRC_TX_ERROR, 0x001, SPR_BRC, SPR_BRC
+IF DEFINED(DEBUGSTREAM42V) && ((DEBUGSTREAM42V) & 256)
+/* V 256: a streamed frame (R_R6) keeps the mark as it is: 784.2 writes SPR 0x02A once, at the mark; ours wrote 0 again
+ * here, right after the second step, and on the chip a streamed frame's FRAMELEN restarts there (~0x1A short) */
+	jne	R_R6, 0x000, dbg_v256_s
+ENDIF
+	mov	0, SPR_RXE_0x54
+IF DEFINED(DEBUGSTREAM42V) && ((DEBUGSTREAM42V) & 256)
+dbg_v256_s:
+ENDIF
+IF COREREV < 40 && !DEFINED(DEBUGSTREAMEND) && !DEFINED(DEBUGSTREAMBASE)
+	jne	RX_STREAM, 0x000, rx_end_streamed1
+ENDIF
+IF (DEFINED(DEBUGSTREAM42B) || DEFINED(DEBUGRX30ON42)) && COREREV >= 40
+	jne	R_R6, 0x000, dbg_s42_sk
+ENDIF
+	mov	FIFOCTL1_BASE, SPR_RXE_FIFOCTL1
+IF COREREV < 40
+rx_end_streamed1:
+ENDIF
+IF COREREV < 40
+/* the address match reads valid here, between the FIFO's base state and
+ * its analyse step (784.2 tests it there; on the chip it is gone later) */
+	jnext	COND_RX_RAMATCH, rx_m_1
+	orx	0, 0, 0x001, RX_MATCH, RX_MATCH
+rx_m_1:
+ENDIF
+IF COREREV < 40
+ENDIF
+IF COREREV < 40 && !DEFINED(DEBUGSTREAMEND) && !DEFINED(DEBUGSTREAMAN)
+	jne	RX_STREAM, 0x000, rx_end_streamed2
+ENDIF
+	mov	FIFOCTL1_ANALYSE, SPR_RXE_FIFOCTL1
+IF (DEFINED(DEBUGSTREAM42B) || DEFINED(DEBUGRX30ON42)) && COREREV >= 40
+dbg_s42_sk:
+ENDIF
+IF COREREV < 40
+rx_end_streamed2:
+	mov	0, RX_STREAM
+ENDIF
+IFDEF DEBUGKEEPREC
+/* test-only: a streamed frame (SHM 0x0B7A) keeps SPR_BRC bit 6 until its end (after rx_complete_wait), as 784.2 keeps
+ * 0x0142 to the push; ours cleared it here right after the second step, and the frame then drained at ~8 bytes per
+ * 9 us (run 2117) */
+	jne	[0x0B7A], 0x000, dbg_kr_s
+ENDIF
+	orx	0, BRC_REC_IN_PROGRESS, 0x000, SPR_BRC, SPR_BRC
+IFDEF DEBUGKEEPREC
+dbg_kr_s:
+ENDIF
+IF COREREV < 40
+/* the copy in shared memory (SPR_RXE_0x1a bit 14), waited for at most
+ * RX_COPY_MAX_US: a streamed frame has no analyse step at its end */
+	or	SPR_TSF_WORD0, 0x000, T0
+rx_complete_wait:
+	jnzx	0, RXSTAT_COPIED, SPR_RXE_0x1a, 0x000, rx_complete_copied
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, RX_COPY_MAX_US, rx_complete_wait
+rx_complete_copied:
+	LOGEV(10, SPR_RXE_0x1a)
+ELSE
+rx_complete_wait:
+	jzx	0, RXSTAT_COPIED, SPR_RXE_0x1a, 0x000, rx_complete_wait
+IFDEF DEBUGKEEPREC
+	orx	0, BRC_REC_IN_PROGRESS, 0x000, SPR_BRC, SPR_BRC
+ENDIF
+ENDIF
+IF COREREV < 40
+/* the crypto engine set for RX only once the copy is in shared memory: set
+ * between FIFOCTL1 0x20C0 and 0x20C2 it cut or shifted the copy around addr1
+ * on the BCM43217 (spec/rx.md) */
+	mov	WEP_CTL_RX_A, SPR_WEP_CTL
+	mov	WEP_CTL_RX, SPR_WEP_CTL
+	mov	0, SPR_WEP_0x48
+	mov	WEP50_RX, SPR_WEP_0x50
+	mov	0, SPR_WEP_0x58
+ELSE
+/* the same from corerev 40: set during the copy, ~72% of the frames on the
+ * BCM4352 ended with a bad FCS (spec/rx.md) */
+IF DEFINED(DEBUGSTREAM42B) || DEFINED(DEBUGRX30ON42)
+	jne	R_R6, 0x000, dbg_s42_wp
+ENDIF
+	mov	WEP_CTL_RX, SPR_WEP_CTL
+IF DEFINED(DEBUGSTREAM42B) || DEFINED(DEBUGRX30ON42)
+dbg_s42_wp:
+	mov	0, R_R6
+ENDIF
+ENDIF
+	mov	RXHDR_MACSTAT0, RX_MACSTAT
+	or	SPR_TSF_WORD0, 0x000, T0
+/* the FCS verdict comes some microseconds after the end on the chip
+ * (spec/rx.md): wait for it, a bad frame up to RX_FCS_WAIT_US */
+rx_tail:
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, RX_TAIL_US, rx_tail
+	jext	COND_RX_FCS_GOOD, rx_tail_done
+	jl	TMP, RX_FCS_WAIT_US, rx_tail
+rx_tail_done:
+	or	SPR_RXE_Copy_Offset, 0x000, SPR_BASE1
+	jnext	COND_RX_FCS_GOOD, rx_bad_fcs
+IF COREREV >= 40
+IFDEF DEBUGSTREAMLOOKUP
+	jne	[0x0B7A], 0x000, rx_lookup_wait_ok
+ENDIF
+	HWCSB2(3)
+	mov	0x0001, SPR_RXE_LOOKUP
+IFDEF DEBUGLOOKUPBOUND
+/* test-only: bounded (200 us, timeouts counted in 0x0B9C): a frame stalled before its first address (FRAMELEN 9
+ * with FIFOCTL1 0x0822) never finishes the lookup, and the unbounded wait hung the PSM (MAC suspend failed) */
+	or	SPR_TSF_WORD0, 0x000, T0
+rx_lookup_wait:
+	jnzx	0, 0, SPR_RXE_LOOKUP_DONE, 0x000, rx_lookup_wait_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, rx_lookup_wait
+	add	[0x0B9C], 1, [0x0B9C]
+rx_lookup_wait_ok:
+ELSE
+rx_lookup_wait:
+	jzx	0, 0, SPR_RXE_LOOKUP_DONE, 0x000, rx_lookup_wait
+ENDIF
+ENDIF
+	HWC42_LATE(3)
+	or	[FR_FC, off1], 0x000, RX_FC
+	srx	1, 2, RX_FC, 0x000, RX_TYPE
+	srx	3, 4, RX_FC, 0x000, RX_SUBTYPE
+	jnzx	0, 0, [FR_ADDR1, off1], 0x000, rx_group
+IF COREREV < 40
+	jnzx	0, 0, RX_MATCH, 0x000, rx_for_us
+ENDIF
+IF COREREV < 40
+/* the address match condition does not come on the BCM43217 (spec/rx.md):
+ * addr1 against our address in the RCM's entries 0-2 (b43-next's
+ * b43_macfilter_set); a data read follows the index one read late */
+	jext	RA_MATCH, rx_for_us
+	mov	0, SPR_RCM_Control
+	or	SPR_RCM_Match_Data, 0x000, TMP
+	jne	SPR_RCM_Match_Data, [FR_ADDR1, off1], rx_other_station
+	mov	1, SPR_RCM_Control
+	or	SPR_RCM_Match_Data, 0x000, TMP
+	jne	SPR_RCM_Match_Data, [FR_ADDR1P1, off1], rx_other_station
+	mov	2, SPR_RCM_Control
+	or	SPR_RCM_Match_Data, 0x000, TMP
+	jne	SPR_RCM_Match_Data, [FR_ADDR1P2, off1], rx_other_station
+	jext	COND_TRUE, rx_for_us
+ENDIF
+IFDEF DEBUGSTREAMLOOKUP
+	je	[0x0B7A], 0x000, dbg_slk_c
+	je	[0x0B75], 0x000, rx_other_station
+	jext	COND_TRUE, rx_for_us
+dbg_slk_c:
+ENDIF
+	jnext	RA_MATCH, rx_other_station
+rx_for_us:
+
+/* unicast for the station */
+	je	RX_TYPE, 0x001, rx_ucast_ctl
+	je	RX_TYPE, 0x002, rx_ucast_data
+	count(CNT_RXMFRMUCASTMBSS)
+	jext	COND_TRUE, rx_ack_and_push
+rx_ucast_data:
+	count(CNT_RXDFRMUCASTMBSS)
+rx_ack_and_push:
+	LOGEV(11, SPR_RXE_0x1a)
+	mov	ACK_FC, RESP_FC
+IF DEFINED(DEBUGRXBA42) && COREREV >= 40
+/* test-only: a QoS data MPDU with Normal Ack policy in an A-MPDU (HT-SIG2's aggregation bit, PLCP copy 0x078E bit 11,
+ * or a member after the first) gets no response while another MPDU is behind it (SPR 0x02B bit 15 clear) and a
+ * compressed Block Ack after the last (spec/ampdu.md "Receive"): SSN = the first's sequence number, bitmap bit
+ * (seq - SSN) for each MPDU of the PPDU taken, all 64 */
+	and	[FR_FC, off1], 0x08C, TMP
+	jne	TMP, 0x088, rx_ba42_no
+	jnzx	1, 5, [(FR_FC + 12), off1], 0x000, rx_ba42_no
+	jne	[AM42_MEMBER], 0x000, rx_ba42_agg
+IF DEFINED(AGG42BAD) || DEFINED(AGG42SKIP) || DEFINED(BADCONT42)
+	jne	[AM42_NBAD], 0x000, rx_ba42_new
+ENDIF
+IF DEFINED(VHTAGG42)
+	srx	2, ENC_FORMAT, SPR_RXE_ENCODING, 0x000, TMP
+	je	TMP, 0x003, rx_ba42_new
+ENDIF
+	srx	2, ENC_FORMAT, SPR_RXE_ENCODING, 0x000, TMP
+	jne	TMP, 0x002, rx_ba42_no
+	jzx	0, 11, [0x078E], 0x000, rx_ba42_no
+rx_ba42_new:
+	mov	0xFFF0, TMP
+	and	[(FR_FC + 11), off1], TMP, [AM42_SSC]
+IF DEFINED(AGG42BAD) || DEFINED(AGG42SKIP) || DEFINED(BADCONT42)
+/* the window starts at the bad MPDUs before this one (the station's sequence numbers run on through an A-MPDU), so
+ * the Block Ack asks for them again */
+	or	[AM42_NBAD], 0x000, TMP
+	sl	TMP, 4, TMP
+	sub	[AM42_SSC], TMP, [AM42_SSC]
+	mov	0, [AM42_NBAD]
+ENDIF
+	mov	0, [AM42_BM]
+	mov	0, [(AM42_BM + 1)]
+	mov	0, [(AM42_BM + 2)]
+	mov	0, [(AM42_BM + 3)]
+rx_ba42_agg:
+	srx	11, 4, [(FR_FC + 11), off1], 0x000, TMP
+	srx	11, 4, [AM42_SSC], 0x000, T0
+	sub	TMP, T0, TMP
+	jge	TMP, 64, rx_ba42_bit
+	and	TMP, 0x00F, T0
+	mov	1, R_WIN
+	sl	R_WIN, T0, R_WIN
+	sr	TMP, 4, TMP
+	mov	AM42_BM, T0
+	add	T0, TMP, SPR_BASE5
+	or	[0x00, off5], R_WIN, [0x00, off5]
+IFDEF BADCONT42
+	mov	1, [BC42_GOOD]
+	or	[(8 + 1), off1], 0x000, [BC42_TA0]
+	or	[(9 + 1), off1], 0x000, [BC42_TA1]
+	or	[(10 + 1), off1], 0x000, [BC42_TA2]
+ENDIF
+rx_ba42_bit:
+	jnzx	0, 15, SPR_RXE_0x56, 0x000, rx_ba42_last
+	jext	COND_TRUE, rx_push
+rx_ba42_last:
+IFDEF SMPDUACK42
+/* a VHT PPDU of one MPDU whose delimiter has EOF (SPR 0x02B bit 14 at the gate) is an S-MPDU: it wants an ACK, not a Block Ack. A
+ * phone repeated 2777 of 11039 lone frames to its retry limit (27 times) under the Block Ack, 784.2 sends it an ACK (runs sm1, sm2) */
+	jne	[AM42_MEMBER], 0x000, rx_sm42_ba
+	srx	2, ENC_FORMAT, SPR_RXE_ENCODING, 0x000, TMP
+	jne	TMP, 0x003, rx_sm42_ba
+	jzx	0, 14, [AM42_GATE], 0x000, rx_sm42_ba
+	jext	COND_TRUE, rx_ba42_no
+rx_sm42_ba:
+ENDIF
+	and	[(FR_FC + 12), off1], 0x00F, [AM42_TID]
+	mov	BA_FC, RESP_FC
+rx_ba42_no:
+ENDIF
+	mov	0, RESP_DUR
+	calls	send_response
+IF DEFINED(RXRESET42) && COREREV >= 40
+/* test-only: the RXE reset as a drop does it (FIFOCTL1 0x0014, 0x0010, 0) at the TX_DONE of the response to a pushed single frame: on the chip
+ * the next frame (~28 us after the ACK) then stays at FRAMELEN 2 with SPR 0x00D FA80 (a good frame 3A80) for 1.6 ms; a queued send after a push
+ * needed the same reset (DEBUGPUSHRESET), and a frame after a drop is received */
+	jne	[AM42_AGG], 0x000, rx_rr42_agg
+	mov	1, [PF42]
+rx_rr42_agg:
+ENDIF
+	calls	rsp_now
+	jext	COND_TRUE, rx_push
+/* responses and control frames are the ucode's, not the host's */
+rx_ucast_ctl:
+	count(CNT_RXCFRMUCAST)
+	je	RX_SUBTYPE, 0x00D, rx_ack
+	je	RX_SUBTYPE, 0x00C, rx_cts
+	je	RX_SUBTYPE, 0x00B, rx_rts
+	je	RX_SUBTYPE, 0x009, rx_block_ack
+IF DEFINED(DEBUGRXBA42) && COREREV >= 40
+	je	RX_SUBTYPE, 0x008, rx_bar42
+ENDIF
+	jext	COND_TRUE, rx_drop
+rx_ack:
+	count(CNT_RXACKUCAST)
+	jne	TX_STATE, TX_WAIT_ACK, rx_drop
+	mov	1, TX_ACKED
+	jext	COND_TRUE, rx_drop
+rx_cts:
+	count(CNT_RXCTSUCAST)
+IF COREREV < 40
+/* the CTS to our RTS: the frame SIFS after it, as after a CTS-to-self */
+	jne	TX_STATE, TX_WAIT_ACK, rx_drop
+	jne	TX_CTS, TX_CTS_WAIT, rx_drop
+	mov	0, SPR_RSP_TIMER_CTL
+	mov	2, TX_CTS
+	calls	tx_phy_data
+	calls	tx_rsp_timer
+	mov	TX_WAIT_MEDIUM, TX_STATE
+	mov	0, SPR_TXE0_CTL
+	mov	TXE0_CTL_SIFS, SPR_TXE0_CTL
+ENDIF
+	jext	COND_TRUE, rx_drop
+/* the CTS keeps the medium for what the RTS announced after it */
+rx_rts:
+	count(CNT_RXRTSUCAST)
+	mov	CTS_FC, RESP_FC
+	sub	[FR_DUR, off1], RESP_TIME_6M, RESP_DUR
+	jges	RESP_DUR, 0x000, rx_rts_dur
+	mov	0, RESP_DUR
+rx_rts_dur:
+	calls	send_response
+	calls	rsp_now
+	jext	COND_TRUE, rx_drop
+IF DEFINED(DEBUGRXBA42) && COREREV >= 40
+/* test-only: a Block Ack Request (BAR control at word FR_FC + 8, its TID in bits 12-15, the starting sequence
+ * control at FR_FC + 9) answered with a compressed Block Ack, as 784.2 answers the station's (the station stalls
+ * until a timeout without it): the bitmap of the A-MPDU taken last if the BAR starts where it did, else none.
+ * BARs counted in 0x0B05, of them at the window's start 0x0B00 */
+rx_bar42:
+	srx	3, 12, [(FR_FC + 8), off1], 0x000, [AM42_TID]
+	mov	0xFFF0, TMP
+	and	[(FR_FC + 9), off1], TMP, TMP
+	je	TMP, [AM42_SSC], rx_bar42_same
+	or	TMP, 0x000, [AM42_SSC]
+	mov	0, [AM42_BM]
+	mov	0, [(AM42_BM + 1)]
+	mov	0, [(AM42_BM + 2)]
+	mov	0, [(AM42_BM + 3)]
+	jext	COND_TRUE, rx_bar42_go
+rx_bar42_same:
+rx_bar42_go:
+	mov	0, [AM42_MEMBER]
+	mov	BA_FC, RESP_FC
+	mov	0, RESP_DUR
+	calls	send_response
+	calls	rsp_now
+	jext	COND_TRUE, rx_drop
+ENDIF
+rx_block_ack:
+	count(CNT_RXBACK)
+	jne	TX_STATE, TX_WAIT_ACK, rx_drop
+	mov	1, TX_ACKED
+	mov	1, TX_BA
+	srx	11, 4, [FR_BA_SSC, off1], 0x000, BA_SSN
+	or	[FR_BA_BM0, off1], 0x000, BA_BM0
+	or	[FR_BA_BM1, off1], 0x000, BA_BM1
+	or	[FR_BA_BM2, off1], 0x000, BA_BM2
+	or	[FR_BA_BM3, off1], 0x000, BA_BM3
+	jext	COND_TRUE, rx_drop
+
+/* unicast for another station: the medium is busy for what it announces
+ * (OpenFWWF: NAV_ALLOCATION from the duration, NAV_CTL bits 15:11 = 2) */
+rx_other_station:
+	jnzx	0, 15, [FR_DUR, off1], 0x000, rx_nav_done
+	or	[FR_DUR, off1], 0x000, SPR_NAV_ALLOCATION
+	orx	4, 11, 0x002, SPR_NAV_CTL, SPR_NAV_CTL
+rx_nav_done:
+	je	RX_TYPE, 0x001, rx_ocast_ctl
+	je	RX_TYPE, 0x002, rx_ocast_data
+	count(CNT_RXMFRMOCAST)
+	jext	COND_TRUE, rx_drop
+rx_ocast_data:
+	count(CNT_RXDFRMOCAST)
+	jext	COND_TRUE, rx_drop
+rx_ocast_ctl:
+	count(CNT_RXCFRMOCAST)
+	jext	COND_TRUE, rx_drop
+
+/* group addressed: the own BSS's beacons and data, every probe request */
+rx_group:
+	je	RX_TYPE, 0x001, rx_mcast_ctl
+	je	RX_TYPE, 0x002, rx_mcast_data
+	count(CNT_RXMFRMMCAST)
+	je	RX_SUBTYPE, 0x008, rx_beacon
+	jext	COND_TRUE, rx_push
+rx_beacon:
+	jnext	BSS_MATCH, rx_beacon_other_bss
+	count(CNT_RXBEACONMBSS)
+	jext	COND_TRUE, rx_push
+rx_beacon_other_bss:
+	count(CNT_RXBEACONOBSS)
+	jext	COND_TRUE, rx_drop
+/* the BSSID is addr2 with FromDS, addr3 with neither DS bit */
+rx_mcast_data:
+	count(CNT_RXDFRMMCAST)
+	jnzx	0, FC_FROMDS, RX_FC, 0x000, rx_mcast_from_ds
+	jnzx	0, FC_TODS, RX_FC, 0x000, rx_drop
+	jext	BSS_MATCH, rx_push
+	jext	COND_TRUE, rx_drop
+rx_mcast_from_ds:
+	jext	COND_TA_BSSID, rx_push
+	jext	COND_TRUE, rx_drop
+rx_mcast_ctl:
+	count(CNT_RXCFRMMCAST)
+	jext	COND_TRUE, rx_drop
+
+rx_bad_fcs:
+	EV0D(5)
+	count(CNT_RXBADFCS)
+IFDEF BADCONT42
+	mov	0, [0x0BDF]
+	jne	[AM42_AGG], 0x000, am42_bad
+ENDIF
+	jext	COND_TRUE, rx_drop
+
+IF DEFINED(AGG42) && COREREV >= 40
+/* test-only: an A-MPDU taken member by member, as 784.2 drives the RXE on the chip (run 2176: FRAMELEN restarts for
+ * each member, the mark = the member's length through it, FIFOCTL1 0x0820 / 0x0822 for the first, 0x1822 from the
+ * first boundary on, the push 0x0823 / 0x1823 at each member's end) and in vchip (the write order: at the mark the
+ * mark = SPR 0x02B's length, 0x20C0, 0x0800; the MAC header in, the lookup, 0x0820, 0x0822; the push at the mark's
+ * COND_RX_COMPLETE; a member: 0x0821, its mark, 0x30E1, 0x1821, the lookup, 0x1821, 0x1822). R_WIN holds 0x02B */
+am42_first:
+IFDEF RSPRATE42
+/* the response rate code from the first MPDU's PLCP, for the Block Ack after the last member */
+	calls	rsp40_rcode
+	or	TMP, 0x000, [AM42_RCODE]
+ENDIF
+	mov	0, [AM42_MEMBER]
+IF DEFINED(AGG42BAD) || DEFINED(AGG42SKIP) || DEFINED(BADCONT42)
+	mov	0, [AM42_NBAD]
+ENDIF
+IFDEF BADCONT42
+	mov	0, [BC42_STEP]
+	mov	0, [BC42_GOOD]
+ENDIF
+	srx	11, 0, R_WIN, 0x000, SPR_RXE_0x54
+	mov	0x20C0, SPR_RXE_FIFOCTL1
+	mov	0x0800, SPR_RXE_FIFOCTL1
+	mov	0x0820, [AM42_PRE]
+	mov	0x0822, [AM42_RUN]
+	jext	COND_TRUE, am42_body
+am42_member:
+IF DEFINED(AGG42BAD) || DEFINED(AGG42SKIP) || DEFINED(BADCONT42)
+/* after bad MPDUs only, this one still starts the Block Ack's window */
+	jne	[AM42_NBAD], 0x000, am42_mb
+ENDIF
+	mov	1, [AM42_MEMBER]
+am42_mb:
+IFDEF MEMBIT42
+/* test-only: at a member boundary 784.2 writes the push value with the push bit cleared (vchip, 3 x 1400 bytes: 0x0823 -> 0x0821 at the
+ * first boundary, 0x1823 -> 0x1821 from the second on); ours wrote 0x0821 at every boundary, bit 12 cleared for a moment */
+	jzx	0, 12, [AM42_RUN], 0x000, am42_mbb0
+	mov	0x1821, SPR_RXE_FIFOCTL1
+	jext	COND_TRUE, am42_mbb1
+am42_mbb0:
+	mov	0x0821, SPR_RXE_FIFOCTL1
+am42_mbb1:
+ELSE
+	mov	0x0821, SPR_RXE_FIFOCTL1
+ENDIF
+/* the member's end only: COND_RX_COMPLETE stays raised from the one before until its EOI; cleared before the mark is
+ * set (after it, a short MPDU's own end, ~5 us at MCS 15, was cleared too: run 2203, FRAMELEN past the mark and no
+ * end within 1 ms) */
+	extcond_eoi_only(COND_RX_COMPLETE)
+	srx	11, 0, R_WIN, 0x000, SPR_RXE_0x54
+	mov	0x30E1, SPR_RXE_FIFOCTL1
+	mov	0x1821, SPR_RXE_FIFOCTL1
+	mov	0x1821, [AM42_PRE]
+	mov	0x1822, [AM42_RUN]
+am42_body:
+	mov	1, [AM42_AGG]
+	mov	1, [0x0B7A]
+	mov	1, RX_INPROG
+	mov	0x0150, SPR_WEP_CTL
+	or	SPR_TSF_WORD0, 0x000, T0
+am42_hw:
+	jnzx	0, 0, SPR_RXE_HDR40, 0x000, am42_hin
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, am42_hw
+am42_hin:
+	HWC42_EARLY(2)
+	HWCSB2(4)
+	mov	0x0001, SPR_RXE_LOOKUP
+	or	SPR_TSF_WORD0, 0x000, T0
+am42_lw:
+	jnzx	0, 0, SPR_RXE_LOOKUP_DONE, 0x000, am42_ld
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 20, am42_lw
+am42_ld:
+	mov	0, [0x0B75]
+	jnext	COND_LK_RA_SELF, am42_ln
+	mov	1, [0x0B75]
+am42_ln:
+AMKEYEND MACRO n
+	EXITM <>
+	ENDM
+	HWC42_LATE(4)
+	or	[AM42_PRE], 0x000, SPR_RXE_FIFOCTL1
+	or	[AM42_RUN], 0x000, SPR_RXE_FIFOCTL1
+IFDEF BADCONT42
+	je	[BC42_STEP], 0x000, am42_bc_ln
+	mov	0, [BC42_STEP]
+	mov	0x1822, [AM42_RUN]
+/* BCHOLD42 (test-only) leaves it out: after a bad member 784.2 writes 0x1824, 0x1826 and nothing more until the push (vchip, ambad 1 4: the
+ * 0x1822 2 us before the end is the RXE's own, bit 2 released at the mark); ours wrote 0x1822 at once, which the chip may take as the release */
+	mov	0x1822, SPR_RXE_FIFOCTL1
+am42_bc_ln:
+ENDIF
+	or	SPR_TSF_WORD0, 0x000, T0
+am42_cw:
+	jext	COND_RX_COMPLETE, am42_c
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 1000, am42_cw
+	add	[AM42_NTO], 1, [AM42_NTO]
+IFDEF BADCONT42
+	mov	1, R_WIN
+	or	R_WIN, 0x000, [0x0BDF]
+	jext	COND_TRUE, am42_bad
+ENDIF
+	mov	0, [AM42_AGG]
+	jext	COND_TRUE, rx_drop
+am42_c:
+	mov	0, RX_INPROG
+	mov	0, R_R6
+/* the push (FIFOCTL1 bit 5, as 784.2's 0x0823 / 0x1823) puts the two pad bytes before the frame: MAC status bit 2 says
+ * so (784.2's 0x8006), or b43-next reads the frame two bytes off (run 2183: 59487 pushes, 1893 frames up) */
+	mov	0x8004, RX_MACSTAT
+	jext	COND_TRUE, rx_tail_done
+/* after a member's push: another behind (0x02B bit 15 clear) is taken at once, else the A-MPDU is over */
+IF DEFINED(BADCONT42) && COREREV >= 40
+/* test-only: an MPDU of an A-MPDU with a bad FCS (or, [0x0BDF] 1, none of whose end came within 1 ms): as 784.2 (vchip, a bad member k of n): FIFOCTL1
+ * 0x0014, 0x0110, 0x0014, 0x0110, 0x0004, then the next MPDU of the same PPDU armed with the mark and 0x30C4 / 0x1804 (its lookup step 0x1824, 0x1826,
+ * 0x1822, push 0x1823); the Block Ack window starts before bad MPDUs at the PPDU's head (AM42_NBAD). The last MPDU bad: the good ones before it are
+ * acknowledged, with the station's address of the last good one (their copy of the header is this one's); not after a timeout. The release dropped once
+ * and went idle in the middle of the PPDU: its other MPDUs stayed in the RXE, one frame behind for 40-60 ms (HT20, 96 times in 20 s). 0x0BD9 MPDUs
+ * taken on, 0x0BDD Block Acks after a bad last, 0x0BDE bad lasts without one */
+am42_bad:
+IFDEF DROPNORM42
+/* test-only: a bad member dropped as 784.2 does on the chip (fifohist, FIFOCTL1 sampled during an HT20 upload: 0x0904 and 0x0900 ~3% of
+ * the time each, 0x0804, 0x1804, 0x1824, 0x1826 never; ours sat in 0x0804 and 0x1826): 0x0014, 0x0110, 0x0014, 0x0110, the RXE's bit 2 waited
+ * for to clear (0x0904 -> 0x0900, up to DNWAIT42 us, default 50, run out 0x0BA6), then the next member armed as after a push (am42_mb; vchip holds bit 2 to the
+ * PPDU's end and so took 784.2 down its 0x30C4 / 0x1804 path, which the chip never shows) */
+	mov	0x0014, SPR_RXE_FIFOCTL1
+	mov	0x0110, SPR_RXE_FIFOCTL1
+	mov	0x0014, SPR_RXE_FIFOCTL1
+	mov	0x0110, SPR_RXE_FIFOCTL1
+	or	SPR_TSF_WORD0, 0x000, T0
+DNWAIT42	EQU 50
+am42_dn_w:
+	jzx	0, 2, SPR_RXE_FIFOCTL1, 0x000, am42_dn_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, DNWAIT42, am42_dn_w
+	add	[0x0BA6], 1, [0x0BA6]
+am42_dn_ok:
+ELSE
+	mov	0x0014, SPR_RXE_FIFOCTL1
+	mov	0x0110, SPR_RXE_FIFOCTL1
+	mov	0x0014, SPR_RXE_FIFOCTL1
+	mov	0x0110, SPR_RXE_FIFOCTL1
+	mov	0x0004, SPR_RXE_FIFOCTL1
+ENDIF
+	or	SPR_RXE_0x56, 0x000, R_WIN
+/* an MPDU that did not end (a timeout) ends the PPDU: no next one to wait for (the loop of its own timeout otherwise) */
+	jne	[0x0BDF], 0x000, am42_bad_last
+	jnzx	0, 15, R_WIN, 0x000, am42_bad_last
+	add	[0x0BD9], 1, [0x0BD9]
+	jne	[AM42_MEMBER], 0x000, am42_bad_go
+	add	[AM42_NBAD], 1, [AM42_NBAD]
+am42_bad_go:
+IF DEFINED(PLAINDROP42) || (DEFINED(DROPNORM42) && !DEFINED(DNARM42))
+	mov	0, [BC42_STEP]
+	jext	COND_TRUE, am42_mb
+ENDIF
+	mov	1, [BC42_STEP]
+	extcond_eoi_only(COND_RX_COMPLETE)
+	srx	11, 0, R_WIN, 0x000, SPR_RXE_0x54
+	mov	0x30C4, SPR_RXE_FIFOCTL1
+	mov	0x1804, SPR_RXE_FIFOCTL1
+	mov	0x1824, [AM42_PRE]
+	mov	0x1826, [AM42_RUN]
+	jext	COND_TRUE, am42_body
+am42_bad_last:
+	AMKEYEND(2)
+	mov	0, SPR_RXE_0x54
+	mov	0x0800, SPR_RXE_FIFOCTL1
+	mov	0, [AM42_AGG]
+	mov	0, RX_INPROG
+	je	[BC42_GOOD], 0x000, am42_bad_none
+	jne	[0x0BDF], 0x000, am42_bad_none
+	add	[0x0BDD], 1, [0x0BDD]
+	or	[BC42_TA0], 0x000, [(8 + 1), off1]
+	or	[BC42_TA1], 0x000, [(9 + 1), off1]
+	or	[BC42_TA2], 0x000, [(10 + 1), off1]
+	mov	BA_FC, RESP_FC
+	mov	0, RESP_DUR
+	calls	send_response
+	calls	rsp_now
+	jext	COND_TRUE, idle
+am42_bad_none:
+	add	[0x0BDE], 1, [0x0BDE]
+	jext	COND_TRUE, idle
+ENDIF
+am42_pushed:
+	mov	0, [AM42_AGG]
+	or	SPR_RXE_0x56, 0x000, R_WIN
+	jzx	0, 15, R_WIN, 0x000, am42_member
+	mov	0x0800, SPR_RXE_FIFOCTL1
+	mov	0, SPR_RXE_0x54
+	AMKEYEND(1)
+	jext	COND_TRUE, idle
+ENDIF
+
+/* the hardware clears a command bit when it is done with it */
+rx_drop:
+IF DEFINED(AGG42) && COREREV >= 40
+	mov	0, [AM42_AGG]
+ENDIF
+IF DEFINED(DEBUGPUSHRESET) && !DEFINED(DEBUGFEAT)
+	mov	1, R_WIN
+	or	R_WIN, 0x000, [0x0BE8]
+ENDIF
+IF COREREV < 40
+	mov	0, RX_PADNEXT
+ENDIF
+	EV0D(4)
+	mov	FIFOCTL1_DROP_A, SPR_RXE_FIFOCTL1
+IFDEF DEBUGBIT2BOUND
+/* test-only: bounded (200 us, timeouts counted in 0x0BDA): after a streamed frame FIFOCTL1 bit 2 can stay set
+ * (0x0804 while the engine streams) and the unbounded wait hung the PSM */
+	or	SPR_TSF_WORD0, 0x000, T0
+rx_drop_wait_a:
+	jzx	0, 2, SPR_RXE_FIFOCTL1, 0x000, rx_drop_wait_a_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, rx_drop_wait_a
+	add	[0x0BDA], 1, [0x0BDA]
+rx_drop_wait_a_ok:
+ELSE
+rx_drop_wait_a:
+	jnzx	0, 2, SPR_RXE_FIFOCTL1, 0x000, rx_drop_wait_a
+ENDIF
+	mov	FIFOCTL1_DROP_B, SPR_RXE_FIFOCTL1
+IFDEF DEBUGBIT2BOUND
+/* test-only: bounded (200 us, timeouts counted in 0x0BDA): after a streamed frame FIFOCTL1 bit 4 can stay set
+ * (0x0804 while the engine streams) and the unbounded wait hung the PSM */
+	or	SPR_TSF_WORD0, 0x000, T0
+rx_drop_wait_b:
+	jzx	0, 4, SPR_RXE_FIFOCTL1, 0x000, rx_drop_wait_b_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, rx_drop_wait_b
+	add	[0x0BDA], 1, [0x0BDA]
+rx_drop_wait_b_ok:
+ELSE
+rx_drop_wait_b:
+	jnzx	0, 4, SPR_RXE_FIFOCTL1, 0x000, rx_drop_wait_b
+ENDIF
+	mov	0, SPR_RXE_FIFOCTL1
+	jext	COND_TRUE, idle
+
+/* The RX header (spec/rx.md section 2), then the push. */
+rx_push:
+	HWCREC_EV(9)
+IF DEFINED(DEBUGPUSHRESET) && !DEFINED(DEBUGFEAT)
+	mov	2, R_WIN
+	or	R_WIN, 0x000, [0x0BE8]
+ENDIF
+	EV0D(3)
+	mov	0, [0x01, off2]
+	srx	1, ENC_FORMAT, SPR_RXE_ENCODING, 0x000, TMP
+IF DEFINED(STAT42) && COREREV >= 40
+/* the PHY's status words come at the PPDU's end: until then they are the reception's before. An A-MPDU member with
+ * another behind it (SPR 0x02B bit 15 clear) has its frame type only, the error, preamble and antenna bits of that
+ * other reception left out (run 2339: a failed one's PLCP error bits in all members but the last, mac80211 dropped
+ * them), and RX status valid clear (word 9), as 784.2 pushes members (run 2341) */
+	je	[AM42_AGG], 0x000, rx_st42_v
+	jnzx	0, 15, SPR_RXE_0x56, 0x000, rx_st42_v
+	or	TMP, 0x000, [0x02, off2]
+	jext	COND_TRUE, rx_st42_d
+rx_st42_v:
+	or	SPR_RXE_PHYRXSTAT0, TMP, [0x02, off2]
+rx_st42_d:
+ELSE
+	or	SPR_RXE_PHYRXSTAT0, TMP, [0x02, off2]
+ENDIF
+	or	SPR_RXE_PHYRXSTAT1, 0x000, [0x03, off2]
+	or	SPR_RXE_PHYRXSTAT2, 0x000, [0x04, off2]
+	or	SPR_RXE_PHYRXSTAT3, 0x000, [0x05, off2]
+IF COREREV >= 40
+	or	SPR_RXE_0x44, 0x000, [0x06, off2]
+	or	SPR_RXE_0x46, 0x000, [0x07, off2]
+ELSE
+	mov	0, [0x06, off2]
+	mov	0, [0x07, off2]
+ENDIF
+	or	RX_MACSTAT, 0x000, [0x08, off2]
+IF COREREV < 40
+/* On corerev 30 the RXE puts a frame 2 bytes on in the RX FIFO after a
+ * pushed frame, not after a dropped one (b43_rx's buffers, runs 723-726:
+ * every frame after a push padded, every one after a drop clean): then MAC
+ * status bit 2 (b43-next B43_RX_MAC_PADDING, brcmsmac RXS_PBPRES); the
+ * length 2 more where it is written, below */
+	je	RX_PADNEXT, 0x000, rx_hdr_nopad
+	or	[0x08, off2], 0x004, [0x08, off2]
+rx_hdr_nopad:
+ENDIF
+IF COREREV >= 40
+	srx	5, 0, SPR_RXE_FRAMECNT, 0x000, TMP
+	sl	TMP, 10, TMP
+	or	TMP, RXHDR_MACSTAT1, [0x09, off2]
+IFDEF STAT42
+	je	[AM42_AGG], 0x000, rx_st42_w
+	jnzx	0, 15, SPR_RXE_0x56, 0x000, rx_st42_w
+	orx	0, 8, 0x000, [0x09, off2], [0x09, off2]
+rx_st42_w:
+ENDIF
+ELSE
+	mov	RXHDR_MACSTAT1, [0x09, off2]
+ENDIF
+	or	RX_TIME, 0x000, [0x0A, off2]
+IF COREREV >= 40
+	or	SHM_CHANSPEC, 0x000, [0x0B, off2]
+	mov	0, [0x0C, off2]
+	mov	0, [0x0D, off2]
+ELSE
+	srx	7, 0, SHM_CHANSPEC, 0x000, TMP
+	sl	TMP, 3, TMP
+	or	TMP, [SHM_PHYTYPE], [0x0B, off2]
+ENDIF
+/* the length last: SPR_RXE_FRAMELEN still counts the frame's last bytes into
+ * the RX buffer just after it has ended */
+IF DEFINED(DEBUGLEN42PLUS4) && COREREV >= 40
+/* test-only: corerev 42 on the chip: FRAMELEN 4 short of the frame (the FCS; an authentication frame came 36 for 40) */
+IFDEF LENAGG42
+/* an A-MPDU's MPDU: FRAMELEN has its FCS (1520 for 6 + 1514), the 2 pad bytes are to add (784.2: 1522, run 2341) */
+	add	SPR_RXE_FRAMELEN, 2, [0x00, off2]
+	jne	[AM42_AGG], 0x000, rx_la42_d
+	add	SPR_RXE_FRAMELEN, 4, [0x00, off2]
+IFDEF LENSTREAM42
+/* a frame that streamed (0x0B7A) has its FCS in FRAMELEN already (a 1514-byte QoS frame: 1520, the header said 1524,
+ * runs 2410-2411) */
+	je	[0x0B7A], 0x000, rx_la42_d
+	or	SPR_RXE_FRAMELEN, 0x000, [0x00, off2]
+ENDIF
+rx_la42_d:
+ELSE
+	add	SPR_RXE_FRAMELEN, 4, [0x00, off2]
+ENDIF
+ELSE
+	or	SPR_RXE_FRAMELEN, 0x000, [0x00, off2]
+ENDIF
+IF COREREV < 40
+/* the RXE's 2 pad bytes before the PLCP count in the length, as OpenFWWF
+ * (frame_len 1522 for a 1514-byte MPDU under 784.2) */
+	je	RX_PADNEXT, 0x000, rx_len_nopad
+	add	[0x00, off2], 2, [0x00, off2]
+rx_len_nopad:
+ENDIF
+	mov	RXHDR_SHM, SPR_RXE_RXHDR_OFFSET
+	mov	RXHDR_WORDS, SPR_RXE_RXHDR_LEN
+/* the push is not waited for: the bit stays set on the chip (784.2 writes
+ * the base value right after it) */
+	LOGEV(12, SPR_RXE_FIFOCTL1)
+IF DEFINED(AGG42) && COREREV >= 40
+	je	[AM42_AGG], 0x000, am42p_n
+	or	[AM42_RUN], 0x001, SPR_RXE_FIFOCTL1
+	jext	COND_TRUE, am42p_d
+am42p_n:
+ENDIF
+	mov	FIFOCTL1_PUSH, SPR_RXE_FIFOCTL1
+IF DEFINED(AGG42) && COREREV >= 40
+am42p_d:
+ENDIF
+	LOGEV(13, SPR_RXE_FIFOCTL1)
+/* the RXE takes the header out of shared memory after the push command and
+ * stops while the PSM reads or writes shared memory: wait, touching none,
+ * until SPR_RXE_RXHDR_OFFSET has moved past the header (spec/rx.md; corerev
+ * 30 and 42); bounded, vchip does not move it */
+	mov	RXHDR_SHM, TMP
+	add	TMP, RXHDR_WORDS, TMP
+	mov	PUSH_WAIT_MAX, T0
+rx_push_wait:
+	je	SPR_RXE_RXHDR_OFFSET, TMP, rx_push_taken
+	sub	T0, 1, T0
+	jne	T0, 0x000, rx_push_wait
+rx_push_taken:
+IF DEFINED(AGG42) && COREREV >= 40
+	jne	[AM42_AGG], 0x000, am42_pushed
+ENDIF
+	LOGEV(14, SPR_RXE_FIFOCTL1)
+IF COREREV < 40
+	mov	1, RX_PADNEXT
+ENDIF
+IF COREREV >= 40
+	mov	FIFOCTL1_ANALYSE, SPR_RXE_FIFOCTL1
+ENDIF
+	mov	FIFOCTL1_BASE, SPR_RXE_FIFOCTL1
+IF COREREV < 40
+/* after the push, as 784.2 (spec/rx.md section 5): MAC command bit 8, the
+ * FIFO analysed again and then released (bit 2 set and cleared) */
+	mov	MACCMD_PUSHED, SPR_MAC_CMD
+	mov	FIFOCTL1_ANALYSE, SPR_RXE_FIFOCTL1
+	mov	FIFOCTL1_BASE, SPR_RXE_FIFOCTL1
+	mov	FIFOCTL1_RX_SUSPEND, SPR_RXE_FIFOCTL1
+	mov	0, SPR_RXE_FIFOCTL1
+ENDIF
+	jext	COND_TRUE, idle
+
+/* ---- responses -------------------------------------------------------- */
+
+/* The ACK or CTS (RESP_FC, RESP_DUR) to the frame in the buffer: to its
+ * addr2, going out SIFS after it (the engine raises COND_TX_NOW). */
+send_response:
+IF COREREV < 40
+/* the PLCP from the basic rate's block (SHM_OFDMBASIC's 6 Mb/s entry, b43's
+ * basic rate map): words 1-2 hold the 14-byte response's SIGNAL for that rate
+ * (6 Mb/s in AP mode, 12 Mb/s on a station on the BCM43217; spec/tx.md) */
+/* the ACK's rate block from the host's basic map (SHM word 0xF0 +
+ * rate code: b43's basic rate memory, each rate's highest basic rate at or
+ * below it) for the received frame's rate, as 784.2 (vchip: 12/18 Mb/s -> 12,
+ * 24-54 -> 24): an OFDM frame's SIGNAL rate code, an HT frame's MCS by its
+ * legacy modulation (802.11 response rates); CCK and CTS keep 6 Mb/s. On air
+ * ours then ACKs the PC's MCS 7 at 24 Mb/s as 784.2 (was 6, runs 653-656) */
+	mov	RESP_RATE_6M, TMP
+	jne	RESP_FC, ACK_FC, rsp_rate_set
+	srx	2, ENC_FORMAT, SPR_RXE_ENCODING, 0x000, TMP
+	je	TMP, 0x002, rsp_rate_ht
+	je	TMP, 0x001, rsp_rate_ofdm
+	mov	RESP_RATE_6M, TMP
+	jext	COND_TRUE, rsp_rate_set
+rsp_rate_ofdm:
+	srx	3, 0, [COPY_LEAD, off1], 0x000, TMP
+	jext	COND_TRUE, rsp_rate_set
+rsp_rate_ht:
+	srx	2, 0, [COPY_LEAD, off1], 0x000, TMP
+	jl	TMP, 1, rsp_rate_m0
+	jl	TMP, 2, rsp_rate_m1
+	jl	TMP, 3, rsp_rate_m2
+	jl	TMP, 4, rsp_rate_m3
+	jl	TMP, 5, rsp_rate_m4
+	jl	TMP, 6, rsp_rate_m5
+	mov	0xC, TMP
+	jext	COND_TRUE, rsp_rate_set
+rsp_rate_m0:
+	mov	0xB, TMP
+	jext	COND_TRUE, rsp_rate_set
+rsp_rate_m1:
+	mov	0xA, TMP
+	jext	COND_TRUE, rsp_rate_set
+rsp_rate_m2:
+	mov	0xE, TMP
+	jext	COND_TRUE, rsp_rate_set
+rsp_rate_m3:
+	mov	0x9, TMP
+	jext	COND_TRUE, rsp_rate_set
+rsp_rate_m4:
+	mov	0xD, TMP
+	jext	COND_TRUE, rsp_rate_set
+rsp_rate_m5:
+	mov	0x8, TMP
+rsp_rate_set:
+	add	TMP, 0x0F0, SPR_BASE5
+	or	[0x00, off5], 0x000, SPR_BASE3
+/* an ACK's Duration: the frame's own less SIFS and the ACK's airtime at its
+ * rate (the response PLCP's rate code), 0 if that is negative, as 784.2
+ * (vchip: 102 us -> 42/54/58 at 6/12/24 Mb/s, 300 -> 240/252/256; on air
+ * 0x003A for the PC's 0x0066, runs 657-668) */
+	jne	RESP_FC, ACK_FC, rsp_dur_done
+	srx	3, 0, [0x01, off3], 0x000, TMP
+	mov	40, RESP_DUR
+	je	TMP, 0x008, rsp_dur_t
+	je	TMP, 0x00C, rsp_dur_t
+	je	TMP, 0x00D, rsp_dur_t
+	mov	44, RESP_DUR
+	je	TMP, 0x009, rsp_dur_t
+	je	TMP, 0x00E, rsp_dur_t
+	mov	48, RESP_DUR
+	je	TMP, 0x00A, rsp_dur_t
+	mov	52, RESP_DUR
+	je	TMP, 0x00F, rsp_dur_t
+	mov	60, RESP_DUR
+rsp_dur_t:
+	sub	[FR_DUR, off1], RESP_DUR, RESP_DUR
+	jges	RESP_DUR, 0x000, rsp_dur_done
+	mov	0, RESP_DUR
+rsp_dur_done:
+	or	[0x01, off3], 0x000, SPR_TME_VAL0
+	or	[0x02, off3], 0x000, SPR_TME_VAL2
+	mov	0, SPR_TME_VAL4
+	or	RESP_FC, 0x000, SPR_TME_VAL6
+	or	RESP_DUR, 0x000, SPR_TME_VAL8
+	or	[FR_ADDR2, off1], 0x000, SPR_TME_VAL10
+	or	[FR_ADDR2_1, off1], 0x000, SPR_TME_VAL12
+	or	[FR_ADDR2_2, off1], 0x000, SPR_TME_VAL14
+	mov	0xFFFF, SPR_TME_MASK6
+	mov	0xFFFF, SPR_TME_MASK8
+	mov	0xFFFF, SPR_TME_MASK10
+	mov	0xFFFF, SPR_TME_MASK12
+	mov	0xFFFF, SPR_TME_MASK14
+/* PHY control as 784.2 builds it for a response (spec/tx.md): word 1 from
+ * the 6 Mb/s rate block, ACKCTSPHYCTL's low bits, OFDM encoding (ACK_PLCP0),
+ * both cores when word 1 asks for CDD/STBC/SDM, else the TX core mask, and
+ * TX power field RSP_TXPWR. */
+	or	[RATE_PHYCTL1, off3], 0x000, SPR_TXE0_PHY_CTL1
+	mov	PHY_CTL_RSP_KEEP, TMP
+	and	[SHM_ACKCTSPHYCTL], TMP, SPR_TXE0_PHY_CTL
+	srx	1, 0, SHM_TXCORES, 0x000, TMP
+	jzx	2, 3, SPR_TXE0_PHY_CTL1, 0x000, rsp_cores
+	mov	3, TMP
+rsp_cores:
+	orx	1, 6, TMP, SPR_TXE0_PHY_CTL, SPR_TXE0_PHY_CTL
+	orx	1, 0, PHY_ENC_OFDM, SPR_TXE0_PHY_CTL, SPR_TXE0_PHY_CTL
+	orx	5, 10, RSP_TXPWR, SPR_TXE0_PHY_CTL, SPR_TXE0_PHY_CTL
+	orx	0, BRC_NEED_RESPONSE, 0x001, SPR_BRC, SPR_BRC
+	mov	TXE0_CTL_IDLE, SPR_TXE0_CTL
+	mov	TXE0_CTL_RESP, SPR_TXE0_CTL
+	or	RX_MACSTAT, MACSTAT_RESPONSE, RX_MACSTAT
+ELSE
+	mov	0, SPR_TXE0_CTL
+IFDEF RSPRATE42
+/* test-only: the response's rate block from the host's basic map (SHM word 0xF0 + rate code) for the received
+ * frame's rate, as corerev 30 above and 784.2 (24 Mb/s for an MCS 7 frame on air, run 2176): an HT frame's MCS by
+ * its modulation (PLCP copy word COPY_LEAD bits 0-2), an OFDM frame's SIGNAL rate code; others and CTS 6 Mb/s. An
+ * A-MPDU member has no PLCP: the first's code (AM42_RCODE) */
+	mov	RESP_RATE_6M, TMP
+	je	RESP_FC, CTS_FC, rsp40_rate_set
+IF DEFINED(AGG42)
+	je	[AM42_MEMBER], 0x000, rsp40_rate_plcp
+	or	[AM42_RCODE], 0x000, TMP
+	jext	COND_TRUE, rsp40_rate_set
+rsp40_rate_plcp:
+ENDIF
+	calls	rsp40_rcode
+rsp40_rate_set:
+	add	TMP, 0x0F0, SPR_BASE5
+	or	[0x00, off5], 0x000, SPR_BASE3
+ELSE
+	or	OFDM_DIRECT_6M, 0x000, SPR_BASE3
+ENDIF
+	or	[0x01, off3], ACK_PLCP_LEN14, SPR_TXPLCP_A
+	or	[0x02, off3], 0x000, SPR_TXPLCP_B
+	or	RESP_FC, 0x000, SPR_TME_VAL12
+	or	RESP_DUR, 0x000, SPR_TME_VAL14
+	or	[FR_ADDR2, off1], 0x000, SPR_TME_VAL16
+	or	[FR_ADDR2_1, off1], 0x000, SPR_TME_VAL18
+	or	[FR_ADDR2_2, off1], 0x000, SPR_TME_VAL20
+	mov	0xFFFF, SPR_TME_MASK12
+	mov	0xFFFF, SPR_TME_MASK14
+	mov	0xFFFF, SPR_TME_MASK16
+	mov	0xFFFF, SPR_TME_MASK18
+	mov	0xFFFF, SPR_TME_MASK20
+IF DEFINED(DEBUGRXBA42) && COREREV >= 40
+/* test-only: a compressed Block Ack (28 bytes and the FCS): the L-SIG length 32 over the rate block's rate (bits 0-4; the parity as for 14: both odd
+ * counts of ones), TME words 11-19 = TA (the frame's RA), BA control 0x0005 with the TID, SSC, bitmap; rsp_start40
+ * then reads 28 bytes with WM0 0xFFC0 / WM1 0x000F */
+	mov	0, [AM42_BA]
+	jne	RESP_FC, BA_FC, rsp40_nba
+	and	[0x01, off3], 0x01F, TMP
+	mov	0x0400, T0
+	or	TMP, T0, SPR_TXPLCP_A
+	or	[FR_ADDR1, off1], 0x000, SPR_TME_VAL22
+	or	[FR_ADDR1P1, off1], 0x000, SPR_TME_VAL24
+	or	[FR_ADDR1P2, off1], 0x000, SPR_TME_VAL26
+	or	[AM42_TID], 0x000, TMP
+	sl	TMP, 12, TMP
+	or	TMP, 0x005, SPR_TME_VAL28
+	or	[AM42_SSC], 0x000, SPR_TME_VAL30
+	or	[AM42_BM], 0x000, SPR_TME_VAL32
+	or	[(AM42_BM + 1)], 0x000, SPR_TME_VAL34
+	or	[(AM42_BM + 2)], 0x000, SPR_TME_VAL36
+	or	[(AM42_BM + 3)], 0x000, SPR_TME_VAL38
+	mov	0xFFFF, T0
+	or	T0, 0x000, SPR_TME_MASK22
+	or	T0, 0x000, SPR_TME_MASK24
+	or	T0, 0x000, SPR_TME_MASK26
+	or	T0, 0x000, SPR_TME_MASK28
+	or	T0, 0x000, SPR_TME_MASK30
+	or	T0, 0x000, SPR_TME_MASK32
+	or	T0, 0x000, SPR_TME_MASK34
+	or	T0, 0x000, SPR_TME_MASK36
+	or	T0, 0x000, SPR_TME_MASK38
+	mov	1, [AM42_BA]
+	add	[AM42_NBA], 1, [AM42_NBA]
+rsp40_nba:
+ENDIF
+/* word 0: OFDM, the chains (bits 6-8) and bit 2 of the beacon's word, the
+ * channel's bandwidth in bits 14-15 (0 20, 1 40, 2 80 MHz, from the
+ * chanspec's 2-4 in bits 11-13); a constant 0x8001 (80 MHz, no chain) the PHY
+ * rejects (spec/tx.md) */
+	srx	2, 11, SHM_CHANSPEC, 0x000, TMP
+	sub	TMP, 2, TMP
+	sl	TMP, 14, TMP
+	and	[SHM_BEACPHYCTL_AC], ACK40_PHY0_KEEP, T0
+	or	TMP, T0, TMP
+	or	TMP, ACK40_PHY0_OFDM, SPR_TXE0_PHY_CTL
+/* words 1 and 2 0 for the response, as 784.2 (otherwise a queued frame's) */
+	mov	0, SPR_TXE0_PHY_CTL1
+	mov	0, SPR_TXE0_0x16
+	orx	0, BRC_NEED_RESPONSE, 0x001, SPR_BRC, SPR_BRC
+	mov	TXE0_CTL_GO40, SPR_TXE0_CTL
+	or	RX_MACSTAT, MACSTAT_RESPONSE, RX_MACSTAT
+ENDIF
+	rets
+
+IF DEFINED(RSPRATE42) && COREREV >= 40
+/* test-only: the response rate code for the frame in the RXE (TMP): an HT frame's MCS by its modulation, an OFDM
+ * frame's SIGNAL rate code (PLCP byte 0, the copy's word 0x078D as the gate reads it), else 6 Mb/s */
+rsp40_rcode:
+	mov	RESP_RATE_6M, TMP
+	srx	2, ENC_FORMAT, SPR_RXE_ENCODING, 0x000, T0
+	je	T0, 0x001, rsp40_rc_ofdm
+IFDEF VHTRSPRATE42
+/* test-only: a VHT frame's MCS, SIG-A2 bits 4..7 (PLCP byte 3's high nibble), the copy's word 0x078E bits 12..15 */
+	je	T0, 0x003, rsp40_rc_vht
+ENDIF
+	jne	T0, 0x002, rsp40_rc_d
+	srx	2, 0, [0x078D], 0x000, T0
+rsp40_rc_mcs:
+	mov	0xB, TMP
+	jl	T0, 1, rsp40_rc_d
+	mov	0xA, TMP
+	jl	T0, 2, rsp40_rc_d
+	mov	0xE, TMP
+	jl	T0, 3, rsp40_rc_d
+	mov	0x9, TMP
+	jl	T0, 4, rsp40_rc_d
+	mov	0xD, TMP
+	jl	T0, 5, rsp40_rc_d
+	mov	0x8, TMP
+	jl	T0, 6, rsp40_rc_d
+	mov	0xC, TMP
+	rets
+IFDEF VHTRSPRATE42
+rsp40_rc_vht:
+	srx	3, 12, [0x078E], 0x000, T0
+	jext	COND_TRUE, rsp40_rc_mcs
+ENDIF
+rsp40_rc_ofdm:
+	srx	3, 0, [0x078D], 0x000, TMP
+rsp40_rc_d:
+	rets
+ENDIF
+/* ---- transmit --------------------------------------------------------- */
+
+tx_frame_now:
+	HWCREC_EV(6)
+	jne	BCN_STATE, 0x000, bcn_now
+IF COREREV < 40
+	jnext	COND_NEED_RESPONSEFR, tx_queued_now
+ELSE
+	jnext	COND_NEED_RESPONSEFR, tx_queued_now40
+ENDIF
+IF COREREV < 40
+	calls	rsp_start
+	jext	COND_TRUE, idle
+ELSE
+	calls	rsp_start40
+	jext	COND_TRUE, idle
+ENDIF
+
+IF COREREV >= 40
+/* A response's start at its TX_NOW from corerev 40, as 784.2 (vchip): the
+ * preamble the beacon and a queued frame have, the response template read
+ * out of FIFO 7 from its start (the TME filled FC, duration and RA), the PLCP
+ * from TxPlcp, the crypto engine out of RX mode until TX_DONE (spec/tx.md). */
+rsp_start40:
+	HWCREC_EV(2)
+	orx	0, BRC_NEED_RESPONSE, 0x000, SPR_BRC, SPR_BRC
+/* test-only DEBUGRSP40NOSUSP leaves this out: a response starts before our push of the frame it answers (rx_ack_and_push),
+ * and on the chip the pulse loses that frame; 784.2 pushes first */
+	mov	FIFOCTL1_RX_SUSPEND, SPR_RXE_FIFOCTL1
+	mov	0, SPR_RXE_FIFOCTL1
+	mov	WEP_CTL_TX40_A, SPR_WEP_CTL
+	orx	0, 4, 0x001, SPR_IFS_CTL, SPR_IFS_CTL
+	mov	0, SPR_BMC_CMD
+	orx	1, 1, 0x000, SPR_BRWK0, SPR_BRWK0
+	mov	0, SPR_TXE0_WM1
+	mov	0, SPR_TXE0_0x70
+	mov	0, SPR_TXE0_WM0
+	mov	ACK40_FIFO, SPR_BMC_CMD
+	mov	ACK40_WM0, SPR_TXE0_WM0
+	mov	0, SPR_TXE0_WM1
+	mov	ACK40_BYTES, SPR_BMC_READLEN
+IF DEFINED(DEBUGRXBA42) && COREREV >= 40
+	je	[AM42_BA], 0x000, rsp40_wm_ack
+	mov	0xFFC0, SPR_TXE0_WM0
+	mov	0x000F, SPR_TXE0_WM1
+	mov	28, SPR_BMC_READLEN
+rsp40_wm_ack:
+ENDIF
+/* the read from the template's start, as 784.2: BMCReadReq 0, BMCReadOffset 0
+ * first (else the beacon's or a queued frame's offset stands) */
+	mov	0, SPR_BMC_READREQ
+	mov	0, SPR_BMC_READOFF
+	mov	ACK40_READREQ, SPR_BMC_READREQ
+	mov	TXSERIAL_GO, SPR_TXSERIAL_CTL
+	mov	WEP_CTL_TX40, SPR_WEP_CTL
+	mov	ACK40_FIFO, SPR_TXE0_SELECT
+	count(CNT_TXALLFRM)
+	je	RESP_FC, CTS_FC, rsp_cts40
+/* (HWCPF27, test-only: the response counters skipped, no SHM access between a push command and the ACK) */
+	count(CNT_TXACKFRM)
+	rets
+rsp_cts40:
+	count(CNT_TXCTSFRM)
+	rets
+ENDIF
+
+IF COREREV < 40
+/* A response's start at its TX_NOW: the template (the TME filled it), the
+ * crypto engine out of RX mode first (spec/tx.md). */
+rsp_start:
+	orx	0, BRC_NEED_RESPONSE, 0x000, SPR_BRC, SPR_BRC
+/* the A-MPDU word and the MPDU length of the queued frame before cleared,
+ * as 784.2 before a response (vchip): left in place, the ACK took them
+ * and the PHY faulted after ~100 responses a minute (runs 289-290) */
+	mov	0, SPR_TXE0_0x70
+	mov	0, SPR_TXE0_0x72
+	mov	0x00FF, SPR_TXE0_WM0
+	mov	0, SPR_TXE0_WM1
+	mov	0, SPR_TXE0_SELECT
+	mov	0, SPR_TXE0_Template_TX_Pointer
+	mov	ACK_BYTES, SPR_TXE0_TX_COUNT
+	mov	WEP_CTL_TX_SENT, SPR_WEP_CTL
+	mov	TXE0_SEL_TEMPLATE, SPR_TXE0_SELECT
+	count(CNT_TXALLFRM)
+	je	RESP_FC, CTS_FC, rsp_cts
+	count(CNT_TXACKFRM)
+	rets
+rsp_cts:
+	count(CNT_TXCTSFRM)
+	rets
+ENDIF
+
+/* On the chip the PHY starts a response at its TX_NOW and wants the data at
+ * once: the RX path waits for it and starts the response there, before the
+ * push (as 784.2, vchip); on a timeout TX_NOW reaches the idle loop. */
+rsp_now:
+	EV0D(9)
+	or	SPR_TSF_WORD0, 0x000, T0
+rsp_now_wait:
+	jext	EOI(COND_TX_NOW), rsp_now_go
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, RSP_NOW_MAX_US, rsp_now_wait
+/* a return must not follow a jump (the PSM does not handle it; b43-masm warns): TMP to itself in between */
+	or	TMP, 0x000, TMP
+	rets
+rsp_now_go:
+IF COREREV < 40
+	jext	COND_TRUE, rsp_start
+ELSE
+	jext	COND_TRUE, rsp_start40
+ENDIF
+
+IF COREREV >= 40
+/* a PHY register access from corerev 40 finishes when SPR 0x018 bit 14
+ * clears (bounded) */
+phy40_wait:
+	mov	64, T0
+phy40_wait_l:
+	jzx	0, 14, SPR_Ext_IHR_Address, 0x000, phy40_wait_d
+	sub	T0, 1, T0
+	jne	T0, 0x000, phy40_wait_l
+phy40_wait_d:
+	or	T0, 0x000, T0 /* not a return right after the jump above */
+	rets
+ENDIF
+
+tx_done:
+	HWCREC_EV(4)
+	RXOVL(0)
+IFDEF HWCERRONCE
+	mov	0, TMP
+	or	TMP, 0x000, [0x0BD7]
+ENDIF
+	EV0D(7)
+IF COREREV < 40
+/* the crypto engine back to RX once the frame is out (its TX_DONE) */
+	mov	WEP_CTL_IDLE_A, SPR_WEP_CTL
+	mov	WEP_CTL_VAL, SPR_WEP_CTL
+	mov	0, SPR_WEP_0x58
+	mov	WEP50_RX, SPR_WEP_0x50
+ENDIF
+/* before corerev 40 TXE0_CTL is left alone here: COND_TX_DONE comes while the
+ * frame still leaves the PHY (spec/tx.md) */
+IF COREREV >= 40 && !DEFINED(DEBUGKEEPCTL)
+	mov	0, SPR_TXE0_CTL
+ENDIF
+IF COREREV >= 40
+/* the crypto engine back to RX once the frame is out */
+	mov	WEP_CTL_RX, SPR_WEP_CTL
+ENDIF
+IF DEFINED(RXRESET42) && COREREV >= 40
+	je	[PF42], 0x000, tx_rr42_no
+	mov	0, [PF42]
+	jne	RX_INPROG, 0x000, tx_rr42_no
+	add	[0x0B7C], 1, [0x0B7C]
+	mov	FIFOCTL1_DROP_A, SPR_RXE_FIFOCTL1
+	or	SPR_TSF_WORD0, 0x000, T0
+tx_rr42_a:
+	jzx	0, 2, SPR_RXE_FIFOCTL1, 0x000, tx_rr42_a_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, tx_rr42_a
+	add	[0x0B7B], 1, [0x0B7B]
+tx_rr42_a_ok:
+	mov	FIFOCTL1_DROP_B, SPR_RXE_FIFOCTL1
+	or	SPR_TSF_WORD0, 0x000, T0
+tx_rr42_b:
+	jzx	0, 4, SPR_RXE_FIFOCTL1, 0x000, tx_rr42_b_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, tx_rr42_b
+	add	[0x0B7B], 1, [0x0B7B]
+tx_rr42_b_ok:
+	mov	0, SPR_RXE_FIFOCTL1
+	mov	1, R_WIN
+	or	R_WIN, 0x000, [0x0BE8]
+tx_rr42_no:
+ENDIF
+/* TxPlcp is not cleared at TX_DONE: the response sets it at the frame's end,
+ * which a TX_DONE can follow before the response starts (run 183) */
+	je	BCN_STATE, 0x002, bcn_done
+IF COREREV < 40
+	jne	TX_STATE, TX_SENDING, tx_done_other
+	je	TX_CTS, 0x001, tx_cts_done
+	jzx	0, TXH_MAC_ACK, [TXH_W_MACCTL, off0], 0x000, tx_report
+	mov	0, TX_ACKED
+	mov	0, TX_BA
+	or	SPR_TSF_WORD0, 0x000, TX_END_TIME
+	mov	TX_WAIT_ACK, TX_STATE
+ELSE
+	jne	TX_STATE, TX_SENDING, idle
+	jzx	0, TXH40_IACK, [TXH40_W_MACLO, off0], 0x000, tx_report40
+	mov	0, TX_ACKED
+	mov	0, TX_BA
+IFDEF DEBUGACKWIN
+	or	SPR_TSF_WORD0, 0x000, TX_END_TIME
+ENDIF
+	mov	TX_WAIT_ACK, TX_STATE
+ENDIF
+	jext	COND_TRUE, idle
+
+IF COREREV < 40
+/* The CTS-to-self is out: the frame SIFS after it, without a backoff (784.2,
+ * vchip: TXE0_CTL 0 then 0x4001). */
+tx_cts_done:
+	jzx	0, TXH_MAC_SENDRTS, [TXH_W_MACCTL, off0], 0x000, tx_cts_self_done
+	mov	TX_CTS_WAIT, TX_CTS
+	mov	0, TX_ACKED
+	mov	RSP_TIMER_VAL, SPR_RSP_TIMER
+	mov	RSP_TIMER_START, SPR_RSP_TIMER_CTL
+	or	SPR_TSF_WORD0, 0x000, TX_END_TIME
+	mov	TX_WAIT_ACK, TX_STATE
+	jext	COND_TRUE, idle
+tx_cts_self_done:
+	mov	2, TX_CTS
+	count(CNT_TXCTSFRM)
+tx_cts_go:
+	calls	tx_phy_data
+	calls	tx_rsp_timer
+	mov	TX_WAIT_MEDIUM, TX_STATE
+	mov	0, SPR_TXE0_CTL
+	mov	TXE0_CTL_SIFS, SPR_TXE0_CTL
+	jext	COND_TRUE, idle
+ENDIF
+IF COREREV < 40
+/* A frame queued by the host: its header to shared memory, then contend for
+ * the medium (the engine raises COND_TX_NOW). The highest FIFO first. */
+tx_prepare:
+	RXOVL(2)
+	mov	3, TX_FIFO
+tx_pick:
+	srx	3, 0, SPR_TXE0_FIFO_RDY, 0x000, TMP
+	sr	TMP, TX_FIFO, TMP
+	jnzx	0, 0, TMP, 0x000, tx_picked
+	sub	TX_FIFO, 1, TX_FIFO
+	jges	TX_FIFO, 0x000, tx_pick
+	jext	COND_TRUE, idle
+tx_picked:
+	sl	TX_FIFO, 8, TX_SEL
+/* request and pick the FIFO (spec/tx.md section 2) */
+	or	TX_FIFO, 0x000, SPR_TXE0_FIFO_RQ_PRI
+	or	TX_SEL, 0x000, [SHM_TXFCUR]
+	orx	0, FIFO_CMD_PICK_BIT, 0x001, TX_SEL, SPR_TXE0_FIFO_CMD
+/* back to the frame start before the copy: on the chip the FIFO's read
+ * point is not there after the pick (spec/tx.md) */
+	or	TX_SEL, SEL_DST_REWIND, SPR_TXE0_SELECT
+	sl	TX_FIFO, 4, TMP
+	add	TMP, EDCF_SHM, SPR_BASE4
+	mov	TXHDR_SHM_BYTES, SPR_TXE0_TX_SHM_ADDR
+	mov	TXH_COPY, SPR_TXE0_TX_COUNT
+	or	TX_SEL, SEL_COPY_SHM, SPR_TXE0_SELECT
+/* on the chip condition 0x2F comes a little after the write and a FIFO
+ * command before the copy ends cuts it short (spec/tx.md): wait for it to
+ * come and go, or COPY_MIN_US if it never shows */
+	or	SPR_TSF_WORD0, 0x000, T0
+tx_copy_start:
+	jext	COND_TX_COPYING, tx_copy_wait
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, COPY_MIN_US, tx_copy_start
+tx_copy_wait:
+	jext	COND_TX_COPYING, tx_copy_wait
+IFDEF AMPDU30
+/* An A-MPDU's first member waits until its FIFO holds the header's
+ * preload_size bytes, as 784.2 (spec/ampdu.md "Preload"): the host raises it
+ * after FIFO underflows */
+	srx	1, TXH_MAC_AMPDU, [TXH_W_MACCTL, off0], 0x000, T0
+	jne	T0, 0x001, tx_preloaded
+	jge	SPR_TXE0_FIFO_BYTES, [AM_PRELOAD, off0], tx_preloaded
+/* ... but not for longer than AM_HOLD_US: the host stops queueing at two
+ * A-MPDUs a ring, its preload can grow beyond what it then holds */
+	jne	AM_HOLD, 0x000, tx_held
+	or	SPR_TSF_WORD0, 0x001, AM_HOLD
+tx_held:
+	sub	SPR_TSF_WORD0, AM_HOLD, TMP
+	mov	AM_HOLD_US, T0
+	jge	TMP, T0, tx_preloaded
+	mov	TX_IDLE, TX_STATE
+	jext	COND_TRUE, idle
+tx_preloaded:
+	mov	0, AM_HOLD
+ENDIF
+	jzx	0, TXH_MAC_HWSEQ, [TXH_W_MACCTL, off0], 0x000, tx_no_seq
+	add	TX_SEQ, 1, TX_SEQ
+tx_no_seq:
+	mov	0, TX_TRIES
+	mov	0, TX_RTSN
+/* a random backoff within the queue's current contention window */
+tx_contend:
+	and	SPR_TSF_Random, [EDCF_CWCUR, off4], SPR_IFS_BKOFFDELAY
+	mov	0, SPR_RSP_TIMER_CTL
+	or	[TXH_W_FES, off0], 0x000, SPR_TX_FES_Time
+	mov	0, TX_CTS
+	jnzx	0, TXH_MAC_SENDCTS, [TXH_W_MACCTL, off0], 0x000, tx_cts_phy
+	jnzx	0, TXH_MAC_SENDRTS, [TXH_W_MACCTL, off0], 0x000, tx_cts_phy
+	calls	tx_rsp_timer
+	calls	tx_phy_data
+	jext	COND_TRUE, tx_phy_set
+/* A CTS-to-self first (mac_ctl SENDCTS), as 784.2 (vchip): its encoding from
+ * extra_ft's RTS field, its preamble from mac_ctl bit 30, PHY control word 1
+ * from phy_ctl1_rts; the frame's own PHY control and response timer once the
+ * CTS is out (tx_cts_done). */
+tx_cts_phy:
+	mov	PHY_CTL_DROP_CTS, TMP
+	nand	[TXH_W_PHYCTL, off0], TMP, T0
+	srx	1, 2, [TXH_W_EFT, off0], 0x000, TMP
+	or	T0, TMP, T0
+	srx	0, TXH_MAC_RTS_SHORT, [TXH_W_MACCTLHI, off0], 0x000, TMP
+	orx	0, 4, TMP, T0, T0
+	srx	1, 0, SHM_TXCORES, 0x000, TMP
+	orx	1, 6, TMP, T0, SPR_TXE0_PHY_CTL
+	or	[TXH_W_PHYCTL1RTS, off0], 0x000, SPR_TXE0_PHY_CTL1
+/* the previous frame's A-MPDU word, MPDU length and mixed-mode length
+ * (SPR 0x0B8/0x0B9/0x089) cleared for the RTS or CTS-to-self, as rsp_start
+ * for a response: left over, the PHY flagged a TX error (condition 0x2D,
+ * N-PHY 0x007) after nearly every RTS (runs 639-642) */
+	mov	0, SPR_TXE0_0x70
+	mov	0, SPR_TXE0_0x72
+	mov	0, SPR_TXE0_0x12
+	jext	COND_TRUE, tx_phy_set
+/* The response timer for a frame that asks for an ACK: 784.2 waits longer
+ * after an HT frame (vchip: 0x00F7, 0x00F2 after a legacy one). */
+tx_rsp_timer:
+	jzx	0, TXH_MAC_ACK, [TXH_W_MACCTL, off0], 0x000, tx_rsp_timer_r
+	mov	RSP_TIMER_VAL, TMP
+	srx	1, 0, [TXH_W_PHYCTL, off0], 0x000, T0
+	jne	T0, PHY_ENC_HT, tx_rsp_timer_v
+	mov	RSP_TIMER_HT, TMP
+tx_rsp_timer_v:
+	or	TMP, 0x000, SPR_RSP_TIMER
+	mov	RSP_TIMER_START, SPR_RSP_TIMER_CTL
+tx_rsp_timer_r:
+	rets
+/* The frame's PHY control words. */
+tx_phy_data:
+	mov	PHY_CTL_DROP, TMP
+	nand	[TXH_W_PHYCTL, off0], TMP, SPR_TXE0_PHY_CTL
+	srx	1, 0, SHM_TXCORES, 0x000, TMP
+/* an HT frame: b43-next puts the TX core mask in the header's antenna bits
+ * (xmit.c, N-PHY with HT: txchain << B43_TXH_PHY_ANT_SHIFT), and its PHY
+ * control word 1 may ask for CDD or STBC on both; 784.2 keeps them (vchip
+ * 0x00C2). With the single core of SHM 0x791 the station took no HT frame
+ * (run 228). */
+	srx	1, 0, [TXH_W_PHYCTL, off0], 0x000, T0
+	jne	T0, PHY_ENC_HT, tx_phy_cores
+	srx	1, 6, [TXH_W_PHYCTL, off0], 0x000, TMP
+tx_phy_cores:
+	orx	1, 6, TMP, SPR_TXE0_PHY_CTL, SPR_TXE0_PHY_CTL
+	or	[TXH_W_PHYCTL1, off0], 0x000, SPR_TXE0_PHY_CTL1
+/* the MPDU length in SPR 0x0B9 bits 15:4, taken from the fallback PLCP's
+ * length field (b43_txhdr plcp_fb bytes 1-2, header bytes 55-56), and the HT
+ * frame's mixed-mode length (mimo_modelen, word 31) in SPR 0x089, as 784.2
+ * for every queued frame (vchip: 0x0420 / 0x002D for an A-MPDU of a 62-byte
+ * MPDU, 0x17E0 / 0x0150 for capture 12, 0x0110 / 0 for a legacy frame) */
+	srx	7, 8, [TXH_W_PLCPFB0, off0], 0x000, TMP
+	orx	7, 8, [TXH_W_PLCPFB1, off0], TMP, TMP
+	sl	TMP, 4, SPR_TXE0_0x72
+	or	[TXH_W_MMLEN, off0], 0x000, SPR_TXE0_0x12
+	rets
+tx_phy_set:
+	mov	TX_WAIT_MEDIUM, TX_STATE
+/* the template modifier off for a queued frame: a response leaves TXE0_WM0
+ * 0x00FF, and the next frame went out with the ACK's PLCP and header, a
+ * 14-byte frame with a wrong FCS (spec/tx.md) */
+	mov	0, SPR_TXE0_WM0
+	mov	0, SPR_TXE0_WM1
+	mov	TXE0_CTL_QUEUED, TMP
+	and	[TXH_W_FC, off0], 0x0FC, T0
+	jne	T0, 0x050, tx_ctl_set
+	or	TMP, TXE0_CTL_TSF, TMP
+tx_ctl_set:
+	mov	TXE0_CTL_IDLE, SPR_TXE0_CTL
+	or	TMP, 0x000, SPR_TXE0_CTL
+	jext	COND_TRUE, idle
+/* A response (ACK/CTS) went out while a queued frame waited for the medium:
+ * the response took over TXE0_CTL, so the frame's contention is armed again
+ * (it was lost until some later event: ping RTTs of 0.5-2 s under an upload,
+ * TCP at ~1 Mbit/s, runs 784-795). After a CTS-to-self or an RTS the frame's
+ * own SIFS start is left alone. */
+tx_done_other:
+	jne	TX_STATE, TX_WAIT_MEDIUM, idle
+	jne	TX_CTS, 0x000, idle
+	RXOVL(1)
+/* the response set its own PHY control, lengths and response timer: the frame's again */
+	calls	tx_rsp_timer
+	calls	tx_phy_data
+/* and through tx_phy_set: the response's template modifier off (WM0/WM1) */
+	jext	COND_TRUE, tx_phy_set
+
+/* The medium is ours: rewind, skip the header to its PLCP, send the rest. */
+tx_queued_now:
+	jne	TX_STATE, TX_WAIT_MEDIUM, idle
+	jnzx	0, TXH_MAC_SENDRTS, [TXH_W_MACCTL, off0], 0x000, tx_rts_check
+	jzx	0, TXH_MAC_SENDCTS, [TXH_W_MACCTL, off0], 0x000, tx_data_now
+	je	TX_CTS, 0x000, tx_cts_now
+	jext	COND_TRUE, tx_data_now
+tx_rts_check:
+	je	TX_CTS, 0x000, tx_rts_now
+tx_data_now:
+	orx	0, FIFO_CMD_PICK_BIT, 0x001, TX_SEL, SPR_TXE0_FIFO_CMD
+	or	TX_SEL, SEL_DST_REWIND, SPR_TXE0_SELECT
+	mov	TXH_PLCP, SPR_TXE0_TX_COUNT
+	or	TX_SEL, SEL_COPY_SKIP, SPR_TXE0_SELECT
+tx_skip_wait:
+	jext	COND_TX_COPYING, tx_skip_wait
+/* An A-MPDU (mac_ctl bits 10:9): 784.2 writes phy_ctl1, then phy_ctl1_rts to
+ * SPR 0x0B8 at TX_NOW (vchip, captures/ac56u-2g-txhdr-ampdu.txt index 3);
+ * without the second the station sent no Block Ack (runs 230-233). */
+	jzx	1, TXH_MAC_AMPDU, [TXH_W_MACCTL, off0], 0x000, tx_not_ampdu
+	or	[TXH_W_PHYCTL1, off0], 0x000, SPR_TXE0_0x70
+	or	[TXH_W_PHYCTL1RTS, off0], 0x000, SPR_TXE0_0x70
+IFDEF AMPDU30
+/* ... then 0x080A, 784.2's read-back on the chip for an A-MPDU's first
+ * member of several (spec/ampdu.md "On the chip") */
+	srx	1, TXH_MAC_AMPDU, [TXH_W_MACCTL, off0], 0x000, T0
+	jne	T0, 0x001, tx_not_ampdu
+	mov	0x080A, SPR_TXE0_0x70
+ENDIF
+tx_not_ampdu:
+	mov	WEP_CTL_TX_SENT, SPR_WEP_CTL
+	or	TX_SEL, SEL_DST_PHY, SPR_TXE0_SELECT
+IFDEF AMPDU30
+/* An A-MPDU goes out as one PPDU (spec/ampdu.md "On the chip", 784.2's
+ * read-backs): at each member's end (SELECT bit 4) the finished member comes
+ * off the FIFO and the next is picked; its header up to its fallback PLCP's
+ * length to SHM, SPR 0x0B8 0x0008 then 0x000B (0x0003 for the last member),
+ * SPR 0x0B9 its MPDU length, the rest of the header skipped to its PLCP and
+ * the PHY selected again; until the member marked last, AM_MAX members or the
+ * PPDU's end (TX_DONE: the FIFO ran dry). */
+	mov	0, AM_LAST
+	srx	1, TXH_MAC_AMPDU, [TXH_W_MACCTL, off0], 0x000, T0
+	jne	T0, 0x001, am_done
+	mov	0, AM_N
+	mov	AM_WAIT_US, AM_LIM
+	or	SPR_TSF_WORD0, 0x000, AM_T
+am_wait:
+	jext	COND_TX_DONE, am_done
+	jnzx	0, 4, SPR_TXE0_SELECT, 0x000, am_next
+	sub	SPR_TSF_WORD0, AM_T, TMP
+	jl	TMP, AM_LIM, am_wait
+	jext	COND_TRUE, am_done
+am_next:
+	orx	0, FIFO_CMD_TAKE_OFF_BIT, 0x001, TX_SEL, SPR_TXE0_FIFO_CMD
+	orx	0, FIFO_CMD_PICK_BIT, 0x001, TX_SEL, SPR_TXE0_FIFO_CMD
+	mov	AM_HDR_BYTES, SPR_TXE0_TX_SHM_ADDR
+	mov	AM_HDR_COPY, SPR_TXE0_TX_COUNT
+	or	TX_SEL, SEL_COPY_SHM, SPR_TXE0_SELECT
+	or	SPR_TSF_WORD0, 0x000, T0
+am_copy_start:
+	jext	COND_TX_COPYING, am_copy_wait
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, COPY_MIN_US, am_copy_start
+am_copy_wait:
+	jext	COND_TX_COPYING, am_copy_wait
+/* not a middle or last member: the one before was this A-MPDU's last, and
+ * the FIFO's head is now the next frame, for the host's next status */
+	srx	1, TXH_MAC_AMPDU, AM_HDR_MACCTL, 0x000, T0
+	jl	T0, 0x002, am_foreign
+	mov	0x0008, SPR_TXE0_0x70
+	srx	1, TXH_MAC_AMPDU, AM_HDR_MACCTL, 0x000, T0
+	mov	0x000B, TMP
+	jne	T0, 0x003, am_b8
+	mov	0x0003, TMP
+am_b8:
+	or	TMP, 0x000, SPR_TXE0_0x70
+	srx	7, 8, AM_HDR_PLCPFB0, 0x000, TMP
+	orx	7, 8, AM_HDR_PLCPFB1, TMP, TMP
+	sl	TMP, 4, SPR_TXE0_0x72
+	mov	AM_HDR_SKIP, SPR_TXE0_TX_COUNT
+	or	TX_SEL, SEL_COPY_SKIP, SPR_TXE0_SELECT
+	or	SPR_TSF_WORD0, 0x000, T0
+am_skip_start:
+	jext	COND_TX_COPYING, am_skip_wait
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, COPY_MIN_US, am_skip_start
+am_skip_wait:
+	jext	COND_TX_COPYING, am_skip_wait
+	or	TX_SEL, SEL_DST_PHY, SPR_TXE0_SELECT
+	srx	1, TXH_MAC_AMPDU, AM_HDR_MACCTL, 0x000, T0
+	je	T0, 0x003, am_last
+	add	AM_N, 1, AM_N
+	jge	AM_N, AM_MAX, am_done
+/* the frame's end bit drops once the PHY is selected again */
+	or	SPR_TSF_WORD0, 0x000, AM_T
+am_clear:
+	jzx	0, 4, SPR_TXE0_SELECT, 0x000, am_cleared
+	sub	SPR_TSF_WORD0, AM_T, TMP
+	jl	TMP, 50, am_clear
+	jext	COND_TRUE, am_done
+am_cleared:
+	or	SPR_TSF_WORD0, 0x000, AM_T
+	jext	COND_TRUE, am_wait
+am_foreign:
+	mov	1, AM_KEEPHEAD
+am_last:
+	mov	1, AM_LAST
+am_done:
+ENDIF
+	extcond_eoi_only(COND_TX_PHYERR)
+	add	TX_TRIES, 1, TX_TRIES
+	count(CNT_TXALLFRM)
+	or	SPR_TSF_WORD0, 0x000, TX_END_TIME
+	mov	TX_SENDING, TX_STATE
+	jext	COND_TRUE, idle
+
+/* An A-MPDU's status (spec/ampdu.md, b43-next handle_irq_transmit_status()):
+ * with a Block Ack, word 0 bit 5 (A-MPDU) and acked, the bitmap's bits 0-3
+ * in place of the frame count, word 1 the Block Ack's starting sequence
+ * control; then a second package, bits 6:5 = 01, the bitmap's bits 4-7 in
+ * bits 4:1, bits 8-31 in bits 31:8, bits 32-63 in word 1. Without one, a
+ * single package with bit 5 and the attempts. */
+tx_report_ampdu:
+IFDEF AMPDU30
+/* An A-MPDU that did not go out to its last member (no CTS, no Block Ack,
+ * the FIFO ran dry): its members left in the FIFO come off down to the one
+ * marked last, so the next pick starts on the next frame */
+	je	AM_LAST, 0x001, am_drained
+	srx	1, TXH_MAC_AMPDU, [TXH_W_MACCTL, off0], 0x000, T0
+	je	T0, 0x003, am_drained
+	mov	0, AM_N
+am_drain:
+	orx	0, FIFO_CMD_PICK_BIT, 0x001, TX_SEL, SPR_TXE0_FIFO_CMD
+	or	TX_SEL, SEL_DST_REWIND, SPR_TXE0_SELECT
+	mov	AM_HDR_BYTES, SPR_TXE0_TX_SHM_ADDR
+	mov	4, SPR_TXE0_TX_COUNT
+	or	TX_SEL, SEL_COPY_SHM, SPR_TXE0_SELECT
+	or	SPR_TSF_WORD0, 0x000, T0
+am_drain_start:
+	jext	COND_TX_COPYING, am_drain_wait
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, COPY_MIN_US, am_drain_start
+am_drain_wait:
+	jext	COND_TX_COPYING, am_drain_wait
+	srx	1, TXH_MAC_AMPDU, AM_HDR_MACCTL, 0x000, T0
+	je	T0, 0x000, am_drained
+	je	T0, 0x001, am_drained
+	orx	0, FIFO_CMD_TAKE_OFF_BIT, 0x001, TX_SEL, SPR_TXE0_FIFO_CMD
+	add	AM_N, 1, AM_N
+	je	T0, 0x003, am_drained
+	jl	AM_N, AM_MAX, am_drain
+am_drained:
+	mov	0, AM_LAST
+ENDIF
+	je	TX_BA, 0x000, tx_report_ampdu_lost
+	sl	BA_SSN, 4, SPR_TX_STATUS2
+	mov	0, SPR_TX_STATUS3
+	sl	BA_BM0, 12, TMP
+	orx	3, 8, TX_RTSN, TMP, TMP
+IFDEF AMPDU30
+/* after a TX underflow: supp_reason PREV, so b43-next raises the preload
+ * (dma.c b43_ampdu_tx_underflow()) */
+	je	AM_UFL, 0x000, tx_prev_a
+	or	TMP, 0x00C, TMP
+	mov	0, AM_UFL
+tx_prev_a:
+ENDIF
+	or	TMP, 0x023, SPR_TX_STATUS0
+	srx	3, 4, BA_BM0, 0x000, T0
+	sl	T0, 1, T0
+	srx	7, 8, BA_BM0, 0x000, TMP
+	sl	TMP, 8, TMP
+	or	TMP, T0, TMP
+	or	BA_BM1, 0x000, SPR_TX_STATUS1
+	or	BA_BM2, 0x000, SPR_TX_STATUS2
+	or	BA_BM3, 0x000, SPR_TX_STATUS3
+	or	TMP, 0x021, SPR_TX_STATUS0
+	jext	COND_TRUE, tx_report_cw
+tx_report_ampdu_lost:
+	mov	0, SPR_TX_STATUS2
+	mov	0, SPR_TX_STATUS3
+	sl	TX_TRIES, 12, TMP
+	orx	3, 8, TX_RTSN, TMP, TMP
+IFDEF AMPDU30
+/* after a TX underflow: supp_reason PREV, so b43-next raises the preload
+ * (dma.c b43_ampdu_tx_underflow()) */
+	je	AM_UFL, 0x000, tx_prev_b
+	or	TMP, 0x00C, TMP
+	mov	0, AM_UFL
+tx_prev_b:
+ENDIF
+	or	TMP, 0x021, SPR_TX_STATUS0
+	jext	COND_TRUE, tx_reported
+/* An RTS (mac_ctl SENDRTS): the header's RTS PLCP and the 16-byte RTS frame
+ * at byte 88, as 784.2 sends it (vchip: skip 88, 22 bytes with SELECT 0x0n26);
+ * then the CTS is awaited (tx_cts_done) and the frame goes SIFS after it. */
+tx_rts_now:
+	orx	0, FIFO_CMD_PICK_BIT, 0x001, TX_SEL, SPR_TXE0_FIFO_CMD
+	or	TX_SEL, SEL_DST_REWIND, SPR_TXE0_SELECT
+	mov	TXH_RTS_PLCP, SPR_TXE0_TX_COUNT
+	or	TX_SEL, SEL_COPY_SKIP, SPR_TXE0_SELECT
+tx_rts_skip:
+	jext	COND_TX_COPYING, tx_rts_skip
+	mov	WEP_CTL_TX_SENT, SPR_WEP_CTL
+	mov	TXH_RTS_BYTES, SPR_TXE0_TX_COUNT
+	or	TX_SEL, SEL_PHY_COUNT_EOF, SPR_TXE0_SELECT
+	extcond_eoi_only(COND_TX_PHYERR)
+	mov	1, TX_CTS
+	add	TX_RTSN, 1, TX_RTSN
+	count(CNT_TXALLFRM)
+	count(CNT_TXRTSFRM)
+	or	SPR_TSF_WORD0, 0x000, TX_END_TIME
+	mov	TX_SENDING, TX_STATE
+	jext	COND_TRUE, idle
+/* The CTS-to-self: the header's RTS PLCP and frame (b43_txhdr rts_plcp and
+ * rts_frame at byte 88, 6 + 10 bytes) to the PHY, as 784.2 (vchip). */
+tx_cts_now:
+	orx	0, FIFO_CMD_PICK_BIT, 0x001, TX_SEL, SPR_TXE0_FIFO_CMD
+	or	TX_SEL, SEL_DST_REWIND, SPR_TXE0_SELECT
+	mov	TXH_RTS_PLCP, SPR_TXE0_TX_COUNT
+	or	TX_SEL, SEL_COPY_SKIP, SPR_TXE0_SELECT
+tx_cts_skip:
+	jext	COND_TX_COPYING, tx_cts_skip
+	mov	WEP_CTL_TX_SENT, SPR_WEP_CTL
+	mov	TXH_CTS_BYTES, SPR_TXE0_TX_COUNT
+	or	TX_SEL, SEL_PHY_COUNT_EOF, SPR_TXE0_SELECT
+	extcond_eoi_only(COND_TX_PHYERR)
+	mov	1, TX_CTS
+	add	TX_RTSN, 1, TX_RTSN
+	count(CNT_TXALLFRM)
+	or	SPR_TSF_WORD0, 0x000, TX_END_TIME
+	mov	TX_SENDING, TX_STATE
+	jext	COND_TRUE, idle
+/* A queued frame whose TX_DONE never came: the TXE stopped, reported unacknowledged. */
+tx_send_check:
+	sub	SPR_TSF_WORD0, TX_END_TIME, TMP
+	sr	TMP, 6, TMP
+	jl	TMP, TX_SEND_MAX_64US, idle_nap
+	mov	TXE0_CTL_IDLE, SPR_TXE0_CTL
+	mov	0, SPR_TXE0_SELECT
+	mov	0, TX_ACKED
+	jext	COND_TRUE, tx_report
+
+/* Waiting for the ACK (rx_ack sets TX_ACKED) or the engine's response
+ * timeout; after a timeout again, with the contention window doubled, up to
+ * the short retry limit. */
+tx_wait_ack:
+	jne	TX_ACKED, 0x000, tx_acked
+	jext	EOI(COND_RX_RSPTMOUT), tx_ack_timeout
+	sub	SPR_TSF_WORD0, TX_END_TIME, TMP
+	jge	TMP, ACK_WAIT_US, tx_ack_timeout
+	jext	COND_TRUE, idle_nap
+tx_acked:
+	mov	0, SPR_RSP_TIMER_CTL
+	jext	COND_TRUE, tx_report
+tx_ack_timeout:
+	RXOVL(5)
+	mov	0, SPR_RSP_TIMER_CTL
+	count(CNT_RXRSPTMOUT)
+IF COREREV < 40
+/* no CTS to the RTS: the RTS counts as the attempt (its status' RTS count) */
+	jne	TX_CTS, TX_CTS_WAIT, tx_ack_cw
+	jl	TX_RTSN, SHORT_RETRY_LIMIT, tx_contend
+	mov	0, TX_ACKED
+	jext	COND_TRUE, tx_report
+tx_ack_cw:
+ENDIF
+IFDEF AMPDU30
+/* An A-MPDU without its Block Ack is reported, not sent again: its members
+ * after the first are off the FIFO; the host completes it without a bitmap */
+	jzx	1, TXH_MAC_AMPDU, [TXH_W_MACCTL, off0], 0x000, tx_ack_retry
+	mov	0, TX_ACKED
+	jext	COND_TRUE, tx_report
+tx_ack_retry:
+ENDIF
+	sl	[EDCF_CWCUR, off4], 1, TMP
+	or	TMP, 0x001, TMP
+	jle	TMP, [EDCF_CWMAX, off4], tx_cw_set
+	or	[EDCF_CWMAX, off4], 0x000, TMP
+tx_cw_set:
+	or	TMP, 0x000, [EDCF_CWCUR, off4]
+	jl	TX_TRIES, SHORT_RETRY_LIMIT, tx_contend
+
+/* The TX status (spec/tx.md section 3), then the frame comes off its FIFO. */
+tx_report:
+IFDEF AMPDU30
+	jne	AM_KEEPHEAD, 0x000, tx_report_kept
+ENDIF
+	orx	0, FIFO_CMD_TAKE_OFF_BIT, 0x001, TX_SEL, SPR_TXE0_FIFO_CMD
+IFDEF AMPDU30
+tx_report_kept:
+	mov	0, AM_KEEPHEAD
+ENDIF
+	or	[TXH_W_COOKIE, off0], 0x000, SPR_TX_STATUS1
+	jnzx	1, TXH_MAC_AMPDU, [TXH_W_MACCTL, off0], 0x000, tx_report_ampdu
+/* the ucode's sequence number only when it assigned one (784.2: 0 otherwise) */
+	mov	0, TMP
+	jzx	0, TXH_MAC_HWSEQ, [TXH_W_MACCTL, off0], 0x000, tx_st_seq
+	or	TX_SEQ, 0x000, TMP
+tx_st_seq:
+	or	TMP, 0x000, SPR_TX_STATUS2
+	mov	0, SPR_TX_STATUS3
+	sl	TX_TRIES, 12, TMP
+	orx	3, 8, TX_RTSN, TMP, TMP
+	orx	0, 1, TX_ACKED, TMP, TMP
+	or	TMP, 0x001, SPR_TX_STATUS0
+	je	TX_ACKED, 0x000, tx_reported
+tx_report_cw:
+	or	[EDCF_CWMIN, off4], 0x000, [EDCF_CWCUR, off4]
+tx_reported:
+	mov	TXE0_CTL_IDLE, SPR_TXE0_CTL
+	mov	TX_IDLE, TX_STATE
+	jext	COND_TRUE, idle
+ENDIF
+
+IF COREREV >= 40
+/* A frame queued by the host: the start of its header to shared memory, then
+ * to the aggregation queue manager; aggregatable frames of the same FIFO go
+ * with it, up to AMPDU_MAX. The engine raises COND_TX_NOW for them. */
+tx_prepare40:
+	mov	3, TX_FIFO
+tx_pick40:
+	srx	3, 0, SPR_AQM_FIFORDY, 0x000, TMP
+	sr	TMP, TX_FIFO, TMP
+	jnzx	0, 0, TMP, 0x000, tx_picked40
+	sub	TX_FIFO, 1, TX_FIFO
+	jges	TX_FIFO, 0x000, tx_pick40
+	jext	COND_TRUE, idle
+tx_picked40:
+/* the start of the next frame's header (after the 4-byte offload header) to
+ * shared memory, through rate block 0's PHY TX control and PLCP: BMCReadReq
+ * 0x8100, as 784.2 (spec/tx.md) */
+	or	TX_FIFO, 0x000, SPR_BMC_CMD
+	mov	0, SPR_BMC_READOFF
+	mov	TXH40_COPY, SPR_BMC_READLEN
+	mov	TXHDR_SHM_BYTES, SPR_XMT_SHMADDR
+	mov	TXH40_COPYREQ, SPR_BMC_READREQ
+tx_copy_wait40:
+	jext	COND_TX_COPYING, tx_copy_wait40
+	or	[TXH40_W_SEQ, off0], 0x000, TX_STATUS_SEQ
+	sr	TX_STATUS_SEQ, 4, TX_STATUS_SEQ
+	jzx	0, TXH40_ASEQ, [TXH40_W_MACLO, off0], 0x000, tx_seq40
+	add	TX_SEQ, 1, TX_SEQ
+	or	TX_SEQ, 0x000, TX_STATUS_SEQ
+tx_seq40:
+	mov	0, TX_N
+/* before the hand-over, as 784.2: the frame's PHY TX control words (rate
+ * block 0; word 1 with bit 14, 784.2's 0x4018), the AQM's 0x209-0x20D, the
+ * engine idle, backoff 2 and the FIFO selected */
+	or	[TXH40_W_PHYCTL0, off0], 0x000, SPR_TXE0_PHY_CTL
+	or	[TXH40_W_PHYCTL1, off0], 0x000, SPR_TXE0_PHY_CTL1
+	orx	0, 14, 0x001, SPR_TXE0_PHY_CTL1, SPR_TXE0_PHY_CTL1
+	or	[TXH40_W_PHYCTL2, off0], 0x000, SPR_TXE0_0x16
+	mov	0xFFFF, spr209
+	mov	0, spr20a
+	mov	0x0FC0, spr20b
+	mov	0, spr20c
+	mov	0, spr20d
+	mov	TXE0_CTL_IDLE, SPR_TXE0_CTL
+	mov	2, SPR_IFS_BKOFFDELAY
+	or	TX_FIFO, 0x000, SPR_TXE0_SELECT
+tx_handover40:
+	orx	0, BMC_AGGREGATE_BIT, 0x001, TX_FIFO, SPR_BMC_CMD
+	add	TX_N, 1, TX_N
+	jzx	0, TXH40_AMPDU, [TXH40_W_MACLO, off0], 0x000, tx_handed40
+	jge	TX_N, AMPDU_MAX, tx_handed40
+	srx	3, 0, SPR_AQM_FIFORDY, 0x000, TMP
+	sr	TMP, TX_FIFO, TMP
+	jnzx	0, 0, TMP, 0x000, tx_handover40
+tx_handed40:
+IF DEFINED(DEBUGMEDWD) && !DEFINED(DEBUGCONTEND)
+	or	SPR_TSF_WORD0, 0x000, [0x0BB8]
+	or	SPR_TSF_WORD1, 0x000, [0x0BB9]
+ENDIF
+/* on the chip nothing contends for the handed-over frame by itself: the
+ * engine's contention bit (spec/tx.md) */
+	mov	TXE0_CTL_QUEUED40, SPR_TXE0_CTL
+	mov	0, TX_TRIES
+	mov	TX_WAIT_MEDIUM, TX_STATE
+	jext	COND_TRUE, idle
+
+/* The medium is ours. A single frame as 784.2 sends it (spec/tx.md): read out
+ * of its FIFO by the BMC past the TX header, the PLCP from the header's rate
+ * block in TxPlcp, the crypto engine out of RX mode until TX_DONE; an A-MPDU's
+ * MPDUs into the serializer one after the other. */
+tx_queued_now40:
+	HWCREC_EV(5)
+IFDEF DEBUGPUSHRESET
+/* test-only: after a push (the last RX exit) the drop's FIFO sequence before the send (FIFOCTL1 0x0014, 0x0010, 0):
+ * on the chip 41 of 44 faulting sends came after a push, 0 of 49 clean ones (FRAMELEN < 8 and the RX crypto busy
+ * after a push); 0x0BED resets */
+	jne	TX_STATE, TX_WAIT_MEDIUM, dbg_pr2_d
+	jne	[0x0BE8], 2, dbg_pr2_d
+	add	[0x0BED], 1, [0x0BED]
+	mov	FIFOCTL1_DROP_A, SPR_RXE_FIFOCTL1
+IFDEF DEBUGBIT2BOUND
+/* test-only: bounded (200 us, timeouts counted in 0x0BDB): after a streamed frame FIFOCTL1 bit 2 can stay set
+ * (0x0804 while the engine streams) and the unbounded wait hung the PSM */
+	or	SPR_TSF_WORD0, 0x000, T0
+dbg_pr2_a:
+	jzx	0, 2, SPR_RXE_FIFOCTL1, 0x000, dbg_pr2_a_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, dbg_pr2_a
+	add	[0x0BDB], 1, [0x0BDB]
+dbg_pr2_a_ok:
+ELSE
+dbg_pr2_a:
+	jnzx	0, 2, SPR_RXE_FIFOCTL1, 0x000, dbg_pr2_a
+ENDIF
+	mov	FIFOCTL1_DROP_B, SPR_RXE_FIFOCTL1
+IFDEF DEBUGBIT2BOUND
+/* test-only: bounded (200 us, timeouts counted in 0x0BDB): after a streamed frame FIFOCTL1 bit 4 can stay set
+ * (0x0804 while the engine streams) and the unbounded wait hung the PSM */
+	or	SPR_TSF_WORD0, 0x000, T0
+dbg_pr2_b:
+	jzx	0, 4, SPR_RXE_FIFOCTL1, 0x000, dbg_pr2_b_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, dbg_pr2_b
+	add	[0x0BDB], 1, [0x0BDB]
+dbg_pr2_b_ok:
+ELSE
+dbg_pr2_b:
+	jnzx	0, 4, SPR_RXE_FIFOCTL1, 0x000, dbg_pr2_b
+ENDIF
+	mov	0, SPR_RXE_FIFOCTL1
+	mov	1, R_WIN
+	or	R_WIN, 0x000, [0x0BE8]
+dbg_pr2_d:
+ENDIF
+	jne	TX_STATE, TX_WAIT_MEDIUM, idle
+	jnzx	0, TXH40_AMPDU, [TXH40_W_MACLO, off0], 0x000, tx_ampdu_now40
+	mov	FIFOCTL1_RX_SUSPEND, SPR_RXE_FIFOCTL1
+	mov	0, SPR_RXE_FIFOCTL1
+	mov	WEP_CTL_TX40_A, SPR_WEP_CTL
+	orx	0, 4, 0x001, SPR_IFS_CTL, SPR_IFS_CTL
+	or	TX_FIFO, 0x000, SPR_BMC_CMD
+	orx	1, 1, 0x000, SPR_BRWK0, SPR_BRWK0
+	mov	0, SPR_TXE0_WM1
+	mov	0, SPR_TXE0_0x70
+	mov	0, SPR_TXE0_WM0
+	mov	0x4400, TMP
+	or	TX_FIFO, TMP, SPR_BMC_CMD
+	mov	TXE0_CTL_IDLE, SPR_TXE0_CTL
+	or	[TXH40_W_PLCP, off0], 0x000, SPR_TXPLCP_A
+	or	[TXH40_W_PLCP1, off0], 0x000, SPR_TXPLCP_B
+	or	[TXH40_W_PLCP2, off0], 0x000, spr325
+	mov	0x8000, TMP
+	or	TX_FIFO, TMP, SPR_BMC_CMD
+	mov	0x003C, spr0e7
+	mov	0x0080, SPR_TXE0_WM0
+	mov	0x0001, SPR_TXSERIAL_CTL
+/* the read's shared-memory side away from our header copy (784.2's rests at
+ * byte 0x0C94) */
+	mov	TXH40_SCRATCH, SPR_XMT_SHMADDR
+	mov	TXH40_BYTES, SPR_BMC_READOFF
+	mov	TXSERIAL_GO, SPR_TXSERIAL_CTL
+	mov	TXH40_FRAMEREQ, SPR_BMC_READREQ
+IFDEF HWCWM1ZERO
+/* HWCWM1ZERO (test-only): TXE0_WM1 left 0 after the frame read, as 784.2 (vchip: 0 only); ours wrote 2 here, enabling the template
+ * engine's word 17 (VAL34, which another path loads with TX_SEQ << 4): the host's unique sequence numbers (hostseq: 0, 1, 2, ...)
+ * reached the air as repeated ones (66-82% repeats) */
+	mov	0, SPR_TXE0_WM1
+ELSE
+	mov	2, SPR_TXE0_WM1
+ENDIF
+	mov	0, spr0e6
+	mov	0x1000, spr0c6
+	mov	0x00C0, SPR_TXE0_WM0
+	mov	WEP_CTL_TX40, SPR_WEP_CTL
+	mov	0, SPR_TSF_Random
+	mov	0x8000, spr083
+	mov	ACK40_FIFO, SPR_TXE0_SELECT
+	add	TX_TRIES, 1, TX_TRIES
+	count(CNT_TXALLFRM)
+	mov	TX_SENDING, TX_STATE
+	jext	COND_TRUE, idle
+tx_ampdu_now40:
+	or	TX_N, 0x000, TMP
+tx_mpdu40:
+	mov	MPDU_GO, SPR_MPDU_GO
+tx_mpdu_wait40:
+	jne	SPR_MPDU_GO, 0x000, tx_mpdu_wait40
+	mov	TXSERIAL_GO, SPR_TXSERIAL_CTL
+	sub	TMP, 1, TMP
+	jne	TMP, 0x000, tx_mpdu40
+	add	TX_TRIES, 1, TX_TRIES
+	count(CNT_TXALLFRM)
+	mov	TX_SENDING, TX_STATE
+	jext	COND_TRUE, idle
+
+/* Waiting for the ACK or Block Ack, or the response timeout: the hardware
+ * retries on these cores, the ucode reports. */
+tx_wait_ack40:
+	jne	TX_ACKED, 0x000, tx_report40
+IFDEF DEBUGACKWIN
+/* test-only: the hardware's response timeout ignored (on the chip most ACKs came after it, with TX already idle); the
+ * ACK waited for 150 us from TX_DONE, spinning (no nap) so the RX path can take it */
+	jext	EOI(COND_RX_RSPTMOUT), dbg_aw_c
+dbg_aw_c:
+	sub	SPR_TSF_WORD0, TX_END_TIME, TMP
+	jl	TMP, 150, idle
+	jext	COND_TRUE, tx_ack_timeout40
+ELSE
+	jext	EOI(COND_RX_RSPTMOUT), tx_ack_timeout40
+	jext	COND_TRUE, idle_nap
+ENDIF
+tx_ack_timeout40:
+	count(CNT_RXRSPTMOUT)
+
+/* The response to the AQM (the MPDUs it acknowledged, then all done with),
+ * then the TX status packages. */
+tx_report40:
+	HWCREC_EV(10)
+	je	TX_ACKED, 0x000, tx_consume40
+	je	TX_BA, 0x000, tx_ack_bitmap40
+	or	BA_BM0, 0x000, SPR_AQM_RCVDBA0
+	or	BA_BM1, 0x000, SPR_AQM_RCVDBA1
+	or	BA_BM2, 0x000, SPR_AQM_RCVDBA2
+	or	BA_BM3, 0x000, SPR_AQM_RCVDBA3
+	or	BA_SSN, 0x000, SPR_AQM_BASSN
+	or	TX_STATUS_SEQ, 0x000, SPR_AQM_REFSN
+	jext	COND_TRUE, tx_update_ba40
+tx_ack_bitmap40:
+	mov	1, SPR_AQM_RCVDBA0
+	mov	0, SPR_AQM_RCVDBA1
+	mov	0, SPR_AQM_RCVDBA2
+	mov	0, SPR_AQM_RCVDBA3
+	mov	0, SPR_AQM_BASSN
+	mov	0, SPR_AQM_REFSN
+tx_update_ba40:
+	orx	0, BMC_GO_BIT, 0x001, TX_FIFO, TMP
+	orx	0, BMC_UPDATE_BA_BIT, 0x001, TMP, SPR_BMC_CMD
+tx_consume40:
+IFDEF DEBUGBMCWAIT
+/* test-only: the UpdateBA command (bit 15, go) done before the consume is written (on the chip an ACKed frame is
+ * sent and reported twice, as if the consume were lost) */
+dbg_bmcw:
+	jnzx	0, BMC_GO_BIT, SPR_BMC_CMD, 0x000, dbg_bmcw
+ENDIF
+	mov	0xFFFF, SPR_AQM_RCVDBA0
+	mov	0xFFFF, SPR_AQM_RCVDBA1
+	mov	0xFFFF, SPR_AQM_RCVDBA2
+	mov	0xFFFF, SPR_AQM_RCVDBA3
+	mov	0, SPR_AQM_BASSN
+	mov	0, SPR_AQM_REFSN
+	orx	0, BMC_GO_BIT, 0x001, TX_FIFO, TMP
+	orx	0, BMC_UPDATE_BA_BIT, 0x001, TMP, TMP
+	orx	0, BMC_CONSUME_BIT, 0x001, TMP, SPR_BMC_CMD
+	mov	STATUS40_PKG1, SPR_TX_STATUS0
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	or	TX_STATUS_SEQ, 0x000, SPR_TX_STATUS1
+	or	[TXH40_W_COOKIE, off0], 0x000, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS0
+	srx	6, 0, SPR_AQM_CONSCNT, 0x000, TMP
+	sl	TMP, 8, TMP
+	or	TMP, 0x003, TMP
+	orx	0, 15, TX_ACKED, TMP, SPR_TX_STATUS1
+	mov	STATUS40_PKG2, SPR_TX_STATUS0
+	or	SPR_TSF_WORD0, 0x000, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	1, SPR_TX_STATUS1
+	mov	1, SPR_TX_STATUS1
+	mov	TX_IDLE, TX_STATE
+	jext	COND_TRUE, idle
+ENDIF
+
+/* ---- beacons ---------------------------------------------------------- */
+
+bcn_swap:
+	xor	BCN_TPL, 0x001, BCN_TPL
+	je	BCN_TPL, 0x001, bcn_free0
+	mov	MACCMD_BCN1, SPR_MAC_CMD
+	jext	COND_TRUE, bcn_freed
+bcn_free0:
+	mov	MACCMD_BCN0, SPR_MAC_CMD
+bcn_freed:
+	mov	IRQ_BEACON, SPR_MAC_IRQLO
+	jext	COND_TRUE, idle
+
+/* The TBTT: tell the host, then send the template in use if it is valid. */
+bcn_tbtt:
+	HWCREC_EV(7)
+	RXOVL(4)
+	mov	IRQ_TBTT_INDI, SPR_MAC_IRQLO
+	srx	1, 0, SPR_MAC_CMD, 0x000, TMP
+	sr	TMP, BCN_TPL, TMP
+	jzx	0, 0, TMP, 0x000, idle
+IF COREREV < 40
+/* a queued frame on the air keeps the TXE: the beacon goes after it */
+	jne	TX_STATE, TX_SENDING, bcn_start
+	mov	1, BCN_PENDING
+	jext	COND_TRUE, idle
+bcn_start:
+ENDIF
+bcn_arm:
+	mov	1, BCN_STATE
+/* the engine contends on bit 0 rising (spec/beacon.md, the register sequence) */
+	mov	TXE0_CTL_IDLE, SPR_TXE0_CTL
+IF COREREV < 40
+	orx	0, BRC_BCN_BUSY, 0x001, SPR_BRC, SPR_BRC
+	mov	0, SPR_TXE0_SELECT
+	mov	PHY_CTL_DROP, TMP
+	nand	[SHM_BEACPHYCTL], TMP, SPR_TXE0_PHY_CTL
+	srx	1, 0, SHM_TXCORES, 0x000, TMP
+	orx	1, 6, TMP, SPR_TXE0_PHY_CTL, SPR_TXE0_PHY_CTL
+	or	[SHM_EXTNPHYCTL], 0x000, SPR_TXE0_PHY_CTL1
+	or	[SHM_BTSFOFF], 0x000, SPR_TSF_0x3a
+	orx	0, BRC_NEED_BEACON, 0x001, SPR_BRC, SPR_BRC
+	orx	0, BRC_CONTENTION, 0x001, SPR_BRC, SPR_BRC
+	mov	0, SPR_TSF_Random
+	mov	0, SPR_IFS_BKOFFDELAY
+ELSE
+/* from corerev 40 the same bookkeeping, the PHY TX control words from
+ * B43_SHM_SH_BEACPHYCTL_AC and the TSF's place in the template (the AC
+ * template's 12-byte header + 24) (spec/beacon.md) */
+	orx	0, BRC_BCN_BUSY, 0x001, SPR_BRC, SPR_BRC
+	or	[SHM_BEACPHYCTL_AC], 0x000, SPR_TXE0_PHY_CTL
+	or	[SHM_BEACPHYCTL_AC1], 0x000, SPR_TXE0_PHY_CTL1
+	mov	0, SPR_TXE0_0x16
+	mov	BCN40_TS_LOC, SPR_TXE0_TS_LOC
+	or	[SHM_BTSFOFF], 0x000, SPR_TSF_0x3a
+	orx	0, BRC_NEED_BEACON, 0x001, SPR_BRC, SPR_BRC
+	orx	0, BRC_CONTENTION, 0x001, SPR_BRC, SPR_BRC
+	mov	0, SPR_TSF_Random
+	mov	0, SPR_IFS_BKOFFDELAY
+ENDIF
+	mov	TXE0_CTL_BEACON, SPR_TXE0_CTL
+	jext	COND_TRUE, idle
+
+/* The beacon's sequence number, over its sequence control through the
+ * template modification values (TXE0_WM0/1 bit n enables value 2n): PPDU
+ * byte 28 after a 6-byte PLCP, 34 after the AC template's 12-byte header. */
+bcn_now:
+	add	TX_SEQ, 1, TX_SEQ
+IF COREREV < 40
+/* the RX engine's suspend bit pulsed, the crypto engine set for TX */
+	mov	FIFOCTL1_RX_SUSPEND, SPR_RXE_FIFOCTL1
+	mov	0, SPR_RXE_FIFOCTL1
+	mov	WEP_CTL_RX_A, SPR_WEP_CTL
+	mov	WEP_CTL_RX, SPR_WEP_CTL
+	orx	0, BRC_FRAME_BURST, 0x001, SPR_BRC, SPR_BRC
+	orx	0, 4, 0x001, SPR_IFS_CTL, SPR_IFS_CTL
+	orx	1, 1, 0x000, SPR_BRWK0, SPR_BRWK0
+	mov	0, SPR_TXE0_WM1
+	mov	0, SPR_TXE0_0x70
+	mov	0, SPR_TXE0_0x72
+	mov	0, SPR_TXE0_WM0
+	orx	0, BRC_CONTENTION, 0x000, SPR_BRC, SPR_BRC
+	mov	0x4000, SPR_TXE0_WM0
+	orx	11, 4, TX_SEQ, 0x000, SPR_TME_VAL28
+	mov	0, SPR_TXE0_SELECT
+	mov	BCN0_TPL_PTR, SPR_TXE0_Template_TX_Pointer
+	or	[SHM_BTL0], 0x000, SPR_TXE0_TX_COUNT
+	je	BCN_TPL, 0x000, bcn_tpl_set
+	mov	BCN1_TPL_PTR, SPR_TXE0_Template_TX_Pointer
+	or	[SHM_BTL1], 0x000, SPR_TXE0_TX_COUNT
+bcn_tpl_set:
+/* the crypto engine sits between the TXE and the PHY: with WEP_CTL bit 9
+ * (its RX mode) set the TXE stops after three words (spec/tx.md) */
+	mov	WEP_CTL_TX_SENT, SPR_WEP_CTL
+	mov	TXE0_SEL_TEMPLATE, SPR_TXE0_SELECT
+/* a PHY TX error held from before blocks this one (spec/tx.md) */
+	extcond_eoi_only(COND_TX_PHYERR)
+/* then the RX side set back */
+	orx	0, BRC_BCN_BUSY, 0x000, SPR_BRC, SPR_BRC
+	mov	0, SPR_IFS_BKOFFDELAY
+	mov	WEP_CTL_TX_SENT, SPR_WEP_CTL
+	mov	7, SPR_TXE0_FIFO_RQ_PRI
+	orx	0, BRC_FRAME_BURST, 0x000, SPR_BRC, SPR_BRC
+	orx	0, BRC_NEED_BEACON, 0x000, SPR_BRC, SPR_BRC
+ELSE
+/* from corerev 40 (784.2, vchip): the RX engine's suspend bit pulsed, the
+ * crypto engine out of RX mode, the template read out of the BMC's FIFO 7,
+ * the crypto engine set for the start and back to RX after it */
+	mov	FIFOCTL1_RX_SUSPEND, SPR_RXE_FIFOCTL1
+	mov	0, SPR_RXE_FIFOCTL1
+	mov	WEP_CTL_TX40_A, SPR_WEP_CTL
+	orx	0, BRC_FRAME_BURST, 0x001, SPR_BRC, SPR_BRC
+	orx	0, 4, 0x001, SPR_IFS_CTL, SPR_IFS_CTL
+	mov	0, SPR_BMC_CMD
+	orx	1, 1, 0x000, SPR_BRWK0, SPR_BRWK0
+	mov	0, SPR_TXE0_WM1
+	mov	0, SPR_TXE0_0x70
+	mov	0, SPR_TXE0_WM0
+	orx	0, BRC_CONTENTION, 0x000, SPR_BRC, SPR_BRC
+	mov	0x0002, SPR_TXE0_WM1
+	orx	11, 4, TX_SEQ, 0x000, SPR_TME_VAL34
+/* a PHY TX error held from before blocks this one (spec/tx.md) */
+	extcond_eoi_only(COND_TX_PHYERR)
+/* the template: b43-next's AC 784 layout (BT_BASE0/1_AC784) puts template n
+ * at byte 0x00D8 + n * 0x200; BMCReadOffset 0x00D8 and BMCReadReq bit 0 = n
+ * address it, the length from SHM BTL0/1 (784.2 on the chip: 0x00D8 and the
+ * template's length, spec/beacon.md) */
+	or	[SHM_BTL0], 0x000, SPR_BMC_READLEN
+	je	BCN_TPL, 0x000, bcn_len_set
+	or	[SHM_BTL1], 0x000, SPR_BMC_READLEN
+bcn_len_set:
+IFDEF DEBUGPUSHRESET
+/* test-only: the same for a beacon: after a push the drop's FIFO sequence first (beacons after a push faulted and went
+ * missing, the station lost us); 0x0BEF resets */
+	jne	[0x0BE8], 2, dbg_prb_d
+	add	[0x0BEF], 1, [0x0BEF]
+	mov	FIFOCTL1_DROP_A, SPR_RXE_FIFOCTL1
+IFDEF DEBUGBIT2BOUND
+/* test-only: bounded (200 us, timeouts counted in 0x0BDC): after a streamed frame FIFOCTL1 bit 2 can stay set
+ * (0x0804 while the engine streams) and the unbounded wait hung the PSM */
+	or	SPR_TSF_WORD0, 0x000, T0
+dbg_prb_a:
+	jzx	0, 2, SPR_RXE_FIFOCTL1, 0x000, dbg_prb_a_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, dbg_prb_a
+	add	[0x0BDC], 1, [0x0BDC]
+dbg_prb_a_ok:
+ELSE
+dbg_prb_a:
+	jnzx	0, 2, SPR_RXE_FIFOCTL1, 0x000, dbg_prb_a
+ENDIF
+	mov	FIFOCTL1_DROP_B, SPR_RXE_FIFOCTL1
+IFDEF DEBUGBIT2BOUND
+/* test-only: bounded (200 us, timeouts counted in 0x0BDC): after a streamed frame FIFOCTL1 bit 4 can stay set
+ * (0x0804 while the engine streams) and the unbounded wait hung the PSM */
+	or	SPR_TSF_WORD0, 0x000, T0
+dbg_prb_b:
+	jzx	0, 4, SPR_RXE_FIFOCTL1, 0x000, dbg_prb_b_ok
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 200, dbg_prb_b
+	add	[0x0BDC], 1, [0x0BDC]
+dbg_prb_b_ok:
+ELSE
+dbg_prb_b:
+	jnzx	0, 4, SPR_RXE_FIFOCTL1, 0x000, dbg_prb_b
+ENDIF
+	mov	0, SPR_RXE_FIFOCTL1
+	mov	1, R_WIN
+	or	R_WIN, 0x000, [0x0BE8]
+dbg_prb_d:
+ENDIF
+	mov	ACK40_FIFO, SPR_BMC_CMD
+	or	BCN_TPL, 0x000, SPR_BMC_READREQ
+	mov	BCN40_TPL_OFF, SPR_BMC_READOFF
+	mov	BCN40_READREQ, TMP
+	or	BCN_TPL, TMP, SPR_BMC_READREQ
+	mov	TXSERIAL_BEACON, SPR_TXSERIAL_CTL
+	orx	0, BRC_BCN_BUSY, 0x000, SPR_BRC, SPR_BRC
+	mov	WEP_CTL_TX40, SPR_WEP_CTL
+	mov	ACK40_FIFO, SPR_TXE0_SELECT
+	orx	0, BRC_FRAME_BURST, 0x000, SPR_BRC, SPR_BRC
+/* the crypto engine stays at WEP_CTL_TX40 until TX_DONE: in RX mode it
+ * starves the TXE and the PHY underflows (spec/tx.md; corerev 30 alike) */
+	orx	0, BRC_NEED_BEACON, 0x000, SPR_BRC, SPR_BRC
+ENDIF
+	mov	2, BCN_STATE
+	jext	COND_TRUE, idle
+
+bcn_done:
+	EV0D(8)
+	mov	0, BCN_STATE
+	mov	IRQ_BEACON_TX_OK, SPR_MAC_IRQLO
+	count(CNT_TXBCNFRM)
+	count(CNT_TXALLFRM)
+IF COREREV < 40
+/* the beacon took TXE0_CTL from a queued frame still waiting for the medium:
+ * that frame contends again */
+	jne	TX_STATE, TX_WAIT_MEDIUM, idle
+	jext	COND_TRUE, tx_contend
+ELSE
+	jext	COND_TRUE, idle
+ENDIF
+

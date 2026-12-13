@@ -1,0 +1,91 @@
+/*
+ * The corerev 42 (BCM4352, AC-PHY) receive / transmit path the release builds with, as found on the RT-AC56U
+ * (QUEUE item 24, runs 1455-2143). Each switch keeps its test-only name for now; NOREV42DEFAULTS builds without them.
+ *
+ * Transmit and association (runs 1455-1717): BMCWAIT, CRYPTOLEN, LEN42PLUS4, PUSHRESET, ACKWIN, FAULTREPORT, MEDWD.
+ * Bounded waits (the PSM wedge): BIT2BOUND, LOOKUPBOUND.
+ * Long frames (runs 2045-2143): the frame streams once the gate (its PLCP length at the mark) says it would not fit the
+ * RX buffer (GATEMARK, STREAMLONG); SPR_BRC 0x0140 before the mark's writes and kept to the frame's end (MARKBRC,
+ * KEEPREC); the second step at FRAMELEN 38 writes FIFOCTL1 0x2082: bit 6 there restarts the RXE's copy and lost the
+ * first 32 bytes (run 2132, spec/rx.md); the RA lookup at that step, bounded 200 us for the lowest rates
+ * (STREAMLOOKUP, SLBOUND); a streamed frame skips the end waits (STREAMEND).
+ * A-MPDUs (runs 2159-2261): taken member by member as 784.2 drives the RXE, the mark at each member's length from
+ * SPR 0x02B, the pushes padded with MAC status bit 2 (AGG42); a compressed Block Ack after the last member with a 64-bit
+ * bitmap, BARs answered (RXBA42); responses at the host's basic rate for the received rate, 24 Mbit/s for MCS 7
+ * (RSPRATE42); a frame whose FRAMELEN has reached the mark at its PLCP taken at once, the mark's event consumed: the
+ * chip raises none for a mark written equal to the count, and a station's 6 Mb/s fallback frames went unanswered
+ * (MARKLATE42). The PHY's status words come at the PPDU's end: members with another behind them carry the frame type
+ * only and RX status valid clear (STAT42, runs 2339-2347: the failed reception's before them had mac80211 drop 0.3% of
+ * the frames), their length is FRAMELEN + 2 (LENAGG42), both as 784.2. A streamed single frame has its FCS in FRAMELEN (LENSTREAM42: 4 bytes too long otherwise, software CCMP then misses the MIC). An upload from an MCS 7 station runs at 28-40
+ * Mbit/s (784.2 40).
+ * A VHT PPDU is taken member by member too, when SPR 0x02B holds a first MPDU's length and the PPDU is no wider than the
+ * channel word's bandwidth (VHTAGG42, VHTBWGATE, runs 2441-2468, vht61-66): a VHT80 AP gets 38-60 of 60 Mbit/s offered
+ * (52.9 mean, 784.2 59.9, without it 2); HT20 unchanged. A lone VHT MPDU whose delimiter has EOF (SPR 0x02B bit 14 at the gate), an
+ * S-MPDU, gets an ACK and not a Block Ack (SMPDUACK42: a phone repeated such frames to its retry limit, 73-98 bursts of ~27 in 20 s, 10-13 s
+ * lost; 0 with it), and the responses to VHT frames go at the rate of the MCS as for HT (VHTRSPRATE42: 24 Mbit/s as 784.2, where the
+ * default sent 6): a phone's WPA2 upload on VHT80 51-58 Mbit/s of 60 (784.2 57, without 36-38).
+ * The RXE is reset as a drop does it (FIFOCTL1 0x0014, 0x0010, 0) at the TX_DONE of the response to a pushed single frame (RXRESET42): the push
+ * after the response's RX suspend pulse left the next full-size 6 Mb/s frame at FRAMELEN 2 for 1.6 ms, then at 506 bytes (30 of 36, 784.2 1 of 17),
+ * and a PC sent each of its 6 Mb/s retries twice (4.5 ms each, 2.0-2.5 now and with 784.2; open VHT80 59 of 60 Mbit/s, WPA2 22-25 against 14).
+ * FRAMELEN under the mark (6) at a PLCP is polled for up to 40 us and the mark's work then done at once, not left to the mark's event, which on the
+ * chip sometimes does not come and left the frame unhandled until the next PLCP (MARKPOLL42): 2.4 / 1.8% of PLCPs against 5.3 / 7.0%; PC WPA2
+ * VHT80 46.5 / 41.2 / 40.4 Mbit/s against 27.5 / 33.3 / 30.0 (784.2 42.7), open, HT20 and the phone as before.
+ * A bad MPDU of an A-MPDU (bad FCS, or no end within 1 ms) is dropped as 784.2 drops it (FIFOCTL1 0x0014, 0x0110, 0x0014, 0x0110, 0x0004), the
+ * next one of the PPDU armed (the mark, 0x30C4 / 0x1804) and the good ones acknowledged (BADCONT42): the release dropped once and went idle in
+ * the middle of the PPDU, its other MPDUs stayed in the RXE, one frame behind for 40-60 ms at a time (HT20, 96 times in 20 s). PC HT20 31.3 / 31.5 /
+ * 35.7 Mbit/s against 20.7 / 22.7 / 24.4 (784.2 35-45), WPA2 VHT80 43.7 / 39.8 against 34.2 / 39.5, open and the phone as before. The loss is higher
+ * (open 0.9% against 0.4%).
+ */
+IF COREREV >= 40 && !DEFINED(NOREV42DEFAULTS)
+DEBUGBMCWAIT	EQU 1
+DEBUGCRYPTOLEN	EQU 1
+DEBUGLEN42PLUS4	EQU 1
+DEBUGPUSHRESET	EQU 1
+DEBUGACKWIN	EQU 1
+DEBUGFAULTREPORT	EQU 1
+DEBUGMEDWD	EQU 1
+DEBUGBIT2BOUND	EQU 1
+DEBUGLOOKUPBOUND	EQU 1
+DEBUGSTREAM42B	EQU 1
+DEBUGSTREAMEND	EQU 1
+DEBUGSTREAMLONG	EQU 1
+DEBUGGATEMARK	EQU 1
+DEBUGMARKBRC	EQU 1
+DEBUGSTREAMLOOKUP	EQU 1
+DEBUGSLBOUND	EQU 200
+DEBUGKEEPREC	EQU 1
+AGG42	EQU 1
+DEBUGRXBA42	EQU 1
+RSPRATE42	EQU 1
+MARKLATE42	EQU 1
+STAT42	EQU 1
+LENAGG42	EQU 1
+LENSTREAM42	EQU 1
+VHTAGG42	EQU 1
+VHTBWGATE	EQU 1
+SMPDUACK42	EQU 1
+VHTRSPRATE42	EQU 1
+RXRESET42	EQU 1
+MARKPOLL42	EQU 40
+BADCONT42	EQU 1
+DROPNORM42	EQU 1
+MEMBIT42	EQU 1
+/*
+ * TX (QUEUE item 24, 2026-12-10 to 12-13, ab431 / bis431 / bis433 / long433 / relfix1 / rel991): the data path leaves
+ * TXE0_WM1 at 0 after the frame read, as 784.2 (HWCWM1ZERO: with 2 the template engine stamped a stale sequence number on
+ * 50-80 % of the frames); a PHY TX error does not abort the frame still on the air (HWCNOFAULTABORT: the abort wrote
+ * TXE0_CTL 0 and reported the frame failed while the hardware kept sending it) and is served once (HWCERRONCE). The last
+ * two only together: alone, each kept the ping loss or made sessions die. Under software CCMP (rel991-3) this release
+ * answered 2995 of 3022 pings in 3 of 3 sessions (784.2 1008 of 1012; the release before it lost ~14 %).
+ * Not here: DEBUGRETRY40 (up to 4 tries for a frame without its ACK). On this TX path it put the TX status reports out of
+ * ring order ("Out of order TX status report") and the sessions died (rel991-1 / -2 / -3: 3 of 10 sessions fine); the
+ * hardware-key test builds, whose hand-over differs, never showed it.
+ * Open: about 3 % of sessions still stop receiving in the middle of a keyed frame (the type-2 hang, QUEUE item 24).
+ */
+HWCWM1ZERO	EQU 1
+HWCNOFAULTABORT	EQU 1
+HWCERRONCE	EQU 1
+IFNDEF DEBUGSTREAM42V
+DEBUGSTREAM42V	EQU 0
+ENDIF
+ENDIF
