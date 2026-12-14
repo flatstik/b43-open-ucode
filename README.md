@@ -30,7 +30,7 @@ The fix is the sequence numbers. The old TX path left a template-engine word on,
 - With software CCMP this build is limited to about 40 Mbit/s up on VHT80 (784.2: about 44).
 - Hardware CCMP works only in test builds, not in this release.
 - In the hardware-CCMP test builds, about 3 % of sessions stop receiving in the middle of a keyed frame. 784.2 never does. This is being researched (b43-next#18).
-- Under load, when the host reads TX statuses late, the transmit side can stall. The statuses of a block of about 15 sent frames never reach b43-next, which then logs "Out of order TX status report" and stops sending to that station. In our test harness this hit about 1 session in 5 at a 60 Mbit/s upload, and 1 of 39 sessions died. The trigger there was the harness itself: a bulk register read that keeps the router busy for 10-12 s (2 of 5 sessions with it, 0 of 4 without, 0 of 5 at 20 Mbit/s). 784.2 survives the same load. Under investigation (b43-next#18).
+- Under load, when the host reads TX statuses late, the transmit side can stall. The statuses of a block of about 15 sent frames never reach b43-next, which then logs "Out of order TX status report" and stops sending to that station. In our test harness this hit about 10 of 57 sessions at a 60 Mbit/s upload, and 4 of those died. The trigger there was the harness itself: a bulk register read that keeps the router busy for 10-12 s (2 of 5 sessions with it, 0 of 4 without, 0 of 5 at 20 Mbit/s). 784.2 survives the same load. Under investigation (b43-next#18).
 
 ## Use
 
