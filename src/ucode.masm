@@ -2851,6 +2851,14 @@ IF COREREV >= 40
  * to the aggregation queue manager; aggregatable frames of the same FIFO go
  * with it, up to AMPDU_MAX. The engine raises COND_TX_NOW for them. */
 tx_prepare40:
+IFDEF HWCPICK87
+/* HWCPICK87: no new send while SPR 0x087 bit 0 is clear (back to idle, the pick retried later). The hardware clears it while the
+ * TX status FIFO has no room; 784.2 stops there (on the chip with the host's status reads held: 0x087 = 0x0400 and AQM FIFO 1
+ * ready until the host reads again). Without it the release sent into the full status ring and lost 16 statuses. */
+	jnzx	0, 0, spr087, 0x000, hwcp87_ok
+	jext	COND_TRUE, idle
+hwcp87_ok:
+ENDIF
 	mov	3, TX_FIFO
 tx_pick40:
 	srx	3, 0, SPR_AQM_FIFORDY, 0x000, TMP

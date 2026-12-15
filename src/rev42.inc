@@ -84,6 +84,14 @@ MEMBIT42	EQU 1
  * Open: hardware-key test builds still stop receiving in the middle of a keyed frame in about 3 % of sessions (item 24).
  */
 HWCWM1ZERO	EQU 1
+/*
+ * TX status ring (2026-12-15, b43-next#18): no new send while SPR 0x087 bit 0 is clear. The hardware clears it while the
+ * TX status FIFO has no room; 784.2 stops there (sampled on the chip with the host's status reads held: 0x087 = 0x0400 and
+ * AQM FIFO 1 ready until the host reads again). Without it the release wrote past the host's read position and lost 16
+ * statuses ("Out of order TX status report", the TX stall): 0 of 13 sessions through a 1 s status-read hold; with it 3 of 3
+ * (software CCMP), 3 of 3 with hardware keys at full rate, and 2 of 2 through a 15 s hold, recovering like 784.2.
+ */
+HWCPICK87	EQU 1
 IFNDEF DEBUGSTREAM42V
 DEBUGSTREAM42V	EQU 0
 ENDIF

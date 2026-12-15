@@ -8,7 +8,7 @@ An open, clean-room D11 microcode for Broadcom 802.11 MACs under the Linux [b43-
 
 | file | core | chip, as tested | instructions | md5 |
 |---|---|---|---|---|
-| `firmware/ucode42.fw` | corerev 42 | BCM4352 (RT-AC56U 5 GHz) | 981 | `721b8768d7013cf556d83f05f4616106` |
+| `firmware/ucode42.fw` | corerev 42 | BCM4352 (RT-AC56U 5 GHz) | 983 | `d6d03e535b176c112a02676e2479b750` |
 | `firmware/ucode30.fw` | corerev 30 | BCM43217 (RT-AC56U 2.4 GHz) | 828 | `58e74575ae408d50e147c140bb9c83fb` |
 
 ## What works
@@ -25,12 +25,20 @@ On the RT-AC56U's BCM4352, WPA2 at VHT80 with software CCMP, a PC uploading and 
 
 The fix is the sequence numbers. The old TX path left a template-engine word on, which stamped a stale sequence number on most frames, and receivers dropped them as duplicates.
 
+**This release (2026-12-15) also fixes the TX stall.** When the host read TX statuses late, the old release kept sending, wrote past the host's read position in the hardware's status ring and lost the statuses of 16 frames. b43-next then logged "Out of order TX status report" and stopped sending to that station. This build starts no new frame while SPR 0x087 bit 0 is clear, which the hardware does while the ring is full. 784.2 behaves the same way: sampled on the chip with the reads held, it stops there and resumes when the host reads. With b43-next holding its status reads on purpose:
+
+| hold | old release | this release | 784.2 |
+|---|---|---|---|
+| 1 s | 0 of 13 sessions | 3 of 3, every status in order | clean |
+| 15 s | wedged for good | 2 of 2: silent, then the ~155 queued frames sent in order | the same |
+
+The same change on a hardware-CCMP test build came through 3 of 3 at full rate.
+
 ## Known issues
 
 - With software CCMP this build is limited to about 40 Mbit/s up on VHT80 (784.2: about 44).
 - Hardware CCMP works only in test builds, not in this release.
-- In the hardware-CCMP test builds, about 3 % of sessions stop receiving in the middle of a keyed frame. 784.2 never does. This is being researched (b43-next#18).
-- Under load, when the host reads TX statuses late, the transmit side can stall. The statuses of a block of about 15 sent frames never reach b43-next, which then logs "Out of order TX status report" and stops sending to that station. In our test harness this hit about 10 of 57 sessions at a 60 Mbit/s upload, and 4 of those died. The trigger there was the harness itself: a bulk register read that keeps the router busy for 10-12 s (2 of 5 sessions with it, 0 of 4 without, 0 of 5 at 20 Mbit/s). 784.2 survives the same load. Under investigation (b43-next#18).
+- Now and then a session stops receiving: the PC's upload stops reaching the router while pings still get through. About 4 % of the software-CCMP sessions so far (1 of the 4 soak sessions of this release), more in the hardware-CCMP test builds. 784.2 never does. This is being researched (b43-next#18).
 
 ## Use
 
