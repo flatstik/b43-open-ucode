@@ -38,7 +38,7 @@ The same change on a hardware-CCMP test build came through 3 of 3 at full rate.
 
 - With software CCMP this build is limited to about 40 Mbit/s up on VHT80 (784.2: about 44).
 - Hardware CCMP works only in test builds, not in this release.
-- Now and then a session stops receiving: the PC's upload stops reaching the router while pings still get through. About 4 % of the software-CCMP sessions so far (1 of the 4 soak sessions of this release), more in the hardware-CCMP test builds. 784.2 never does. This is being researched (b43-next#18).
+- Now and then a session stops receiving: the PC's upload stops reaching the router while pings still get through. About 4 % of the software-CCMP sessions of the release before this one; 2 of the 8 soak sessions of this release so far, which is being checked; more in the hardware-CCMP test builds. 784.2 never does. This is being researched (b43-next#18).
 
 ## Use
 
