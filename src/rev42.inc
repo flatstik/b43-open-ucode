@@ -41,7 +41,9 @@ DEBUGBMCWAIT	EQU 1
 DEBUGCRYPTOLEN	EQU 1
 DEBUGLEN42PLUS4	EQU 1
 DEBUGPUSHRESET	EQU 1
+IFNDEF NOACKWIN /* test-only: NOACKWIN leaves it out (the hardware response timeout taken, 2026-12-27) */
 DEBUGACKWIN	EQU 1
+ENDIF
 DEBUGFAULTREPORT	EQU 1
 DEBUGMEDWD	EQU 1
 DEBUGBIT2BOUND	EQU 1
@@ -91,7 +93,37 @@ HWCWM1ZERO	EQU 1
  * statuses ("Out of order TX status report", the TX stall): 0 of 13 sessions through a 1 s status-read hold; with it 3 of 3
  * (software CCMP), 3 of 3 with hardware keys at full rate, and 2 of 2 through a 15 s hold, recovering like 784.2.
  */
+IFNDEF HWCNOPICK87
 HWCPICK87	EQU 1
+ENDIF
+/*
+ * TX for b43-next's TX block ack sessions, retries, and the TX path fixes since 2026-12-15 (b43-next#18, 2026-12-29).
+ * b43-next opens TX block ack sessions with this ucode; the release before passed no traffic in them on plain b43-next main
+ * (B1: 29 frames, 0 of 5 pings in 4 of 4 runs).
+ * - NOAMPATH40: a frame with MAC_AMPDU goes out as any other frame (it took the A-MPDU path, half built with no A-MPDU
+ *   flags, and nothing arrived: AC56U 0 of 100 pings, with MAC_AMPDU masked by the driver 78-100).
+ * - STATBA40: the TX status's words 5-6 carry the block ack bitmap from word 1's sequence number, word 4 = 1, as 784.2
+ *   posts them; b43-next counts an MPDU of a session acked only by its bit there (ours wrote zeros: every acked MPDU
+ *   counted lost and sent again, ~50 % "failed").
+ * - RETRY40 (with the Retry bit through TME word 6): without an ACK the frame contends again up to the host's short retry
+ *   limit. AC56U channel 48, good air: UDP loss 0.005-1.2 % (without: 12-14 %), TCP 15-25 Mbit/s (without: 1-13);
+ *   B1 15-min UDP floods 0.14-0.18 % failed (without: 2.3-4.6 %).
+ * - BMCIDLE, STATTRIES, HWCMPDUTMO, SENDWD40 / SENDWD40FLUSH, PLCPAQM, LSIG321, HDRDLY=10: the item 33 HT TX path
+ *   (L-SIG in SPR 0x321, the TX attempt count in the status, bounded MPDU_GO / send waits).
+ * Release candidate on plain b43-next main (52a5d759), B1: 136-184k frames per flood, 0-2 failed, 5 of 5 pings in 4 of 4
+ * runs (784.2 179k, 0).
+ */
+NOAMPATH40	EQU 1
+STATBA40	EQU 1
+RETRY40	EQU 1
+BMCIDLE	EQU 1
+STATTRIES	EQU 1
+HWCMPDUTMO	EQU 1
+SENDWD40	EQU 1
+SENDWD40FLUSH	EQU 1
+PLCPAQM	EQU 1
+LSIG321	EQU 1
+HDRDLY	EQU 10
 IFNDEF DEBUGSTREAM42V
 DEBUGSTREAM42V	EQU 0
 ENDIF

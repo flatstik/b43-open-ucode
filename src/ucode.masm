@@ -18,6 +18,9 @@ REC_TMP	EQU 0x0BE7
 HWCREC_EV MACRO id
 	EXITM <>
 	ENDM
+HBRT MACRO n
+	EXITM <>
+	ENDM
 HWCSB2 MACRO n
 	EXITM <>
 	ENDM
@@ -815,6 +818,29 @@ dbg_mw_go:
 	mov	TXE0_CTL_QUEUED40, SPR_TXE0_CTL
 dbg_mw_d:
 ENDIF
+IFDEF SENDWD40
+/* SENDWD40 (test-only, item 33 / item 27 TX wedge): b1wedge2 (IDLESNAP) caught every wedge as TX_STATE = TX_SENDING with TXE0_CTL 0
+ * (a TX_DONE zeroed it, none moved the state on), TX_ACKED 1, the idle loop running: before corerev 40 tx_send_check ends such a
+ * send, here nothing did. A send with the engine disarmed 4 ms after its MPDUs went out continues as its TX_DONE would (the ACK
+ * wait: reported acknowledged when TX_ACKED, else the response timeout path); counted in SHM 0x02F6 */
+	jne	TX_STATE, TX_SENDING, swd40_d
+	jne	SPR_TXE0_CTL, 0x000, swd40_d
+	sub	SPR_TSF_WORD0, [0x02F7], TMP
+SENDWD40US	EQU 4000
+	mov	SENDWD40US, T0
+	jl	TMP, T0, swd40_d
+	add	[0x02F6], 1, [0x02F6]
+IFDEF SENDWD40FLUSH
+/* SENDWD40FLUSH: the TXE dropped as pre-40 tx_send_check does (b1swd: without it a report came twice, reports = picks + 1, and an
+ * out-of-order reset followed in 3 / 4 arms: the engine still held the frame) */
+	mov	TXE0_CTL_IDLE, SPR_TXE0_CTL
+	mov	0, SPR_TXE0_SELECT
+ENDIF
+	or	SPR_TSF_WORD0, 0x000, TX_END_TIME
+	mov	TX_WAIT_ACK, TX_STATE
+	jext	COND_TRUE, tx_wait_ack40
+swd40_d:
+ENDIF
 	jne	TX_STATE, TX_IDLE, idle_nap
 	and	SPR_AQM_FIFORDY, 0x00F, TMP
 	jne	TMP, 0x000, tx_prepare40
@@ -1001,13 +1027,16 @@ IF DEFINED(DEBUGSMPDU42) || DEFINED(SMPDUACK42)
 	or	R_WIN, 0x000, [AM42_GATE]
 ENDIF
 	jnzx	0, 15, R_WIN, 0x000, rx_va42_s
+	HBRT(1)
 	jext	COND_TRUE, am42_first
 rx_va42_s:
+	HBRT(2)
 	mov	0x0FFF, TMP
 	jext	COND_TRUE, dbg_gm_set
 rx_va42_n:
 ENDIF
 	jne	R_WIN, 0x001, dbg_gm_set
+	HBRT(3)
 	srx	10, 5, [0x078D], 0x000, TMP
 	orx	0, 11, [0x078E], TMP, TMP
 	jext	COND_TRUE, dbg_gm_set
@@ -1020,6 +1049,7 @@ IF DEFINED(AGG42) && COREREV >= 40
 	jzx	0, 11, [0x078E], 0x000, am42g_n
 	or	SPR_RXE_0x56, 0x000, R_WIN
 	jnzx	0, 15, R_WIN, 0x000, am42g_n
+	HBRT(4)
 	jext	COND_TRUE, am42_first
 am42g_n:
 ENDIF
@@ -2852,9 +2882,10 @@ IF COREREV >= 40
  * with it, up to AMPDU_MAX. The engine raises COND_TX_NOW for them. */
 tx_prepare40:
 IFDEF HWCPICK87
-/* HWCPICK87: no new send while SPR 0x087 bit 0 is clear (back to idle, the pick retried later). The hardware clears it while the
- * TX status FIFO has no room; 784.2 stops there (on the chip with the host's status reads held: 0x087 = 0x0400 and AQM FIFO 1
- * ready until the host reads again). Without it the release sent into the full status ring and lost 16 statuses. */
+/* HWCPICK87 (test-only, release TX stall, 2026-12-15): no new send while SPR 0x087 bit 0 is clear (back to idle, the pick retried
+ * later); with HWCPICK87N, 0x0B88 counts the passes it held. Chip (holdscan1, deathmon16): while the host leaves statuses unread, 784.2 stops sending
+ * after ~15 frames and stays stopped with 0x087 = 0x0400 (bit 0 clear; 0x0401 while it sends) and AQM FIFO 1 ready (0x21C = 2) until
+ * the host reads again; ours keeps 0x0421 and sends into the full status ring */
 	jnzx	0, 0, spr087, 0x000, hwcp87_ok
 	jext	COND_TRUE, idle
 hwcp87_ok:
@@ -2871,6 +2902,20 @@ tx_picked40:
 /* the start of the next frame's header (after the 4-byte offload header) to
  * shared memory, through rate block 0's PHY TX control and PLCP: BMCReadReq
  * 0x8100, as 784.2 (spec/tx.md) */
+IFDEF BMCIDLE
+/* BMCIDLE (test-only, item 33 / 27): the header read only once the previous BMC read is done (go bit 15 of BMCReadReq clear and no
+ * copy running), bounded 100 us, waits counted in SHM 0x02D4: b1ckr3: every other pick under load copied the frame's 802.11 header
+ * (word 6 = 0x19F5, the AP address bytes f5 19) instead of b43's TX header, right after a frame read (BMCReadReq 0x0480, READOFF 0x7C) */
+	or	SPR_TSF_WORD0, 0x000, T0
+bmci_w:
+	jnzx	0, 15, SPR_BMC_READREQ, 0x000, bmci_b
+	jnext	COND_TX_COPYING, bmci_d
+bmci_b:
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, 100, bmci_w
+	add	[0x02D4], 1, [0x02D4]
+bmci_d:
+ENDIF
 	or	TX_FIFO, 0x000, SPR_BMC_CMD
 	mov	0, SPR_BMC_READOFF
 	mov	TXH40_COPY, SPR_BMC_READLEN
@@ -2878,6 +2923,15 @@ tx_picked40:
 	mov	TXH40_COPYREQ, SPR_BMC_READREQ
 tx_copy_wait40:
 	jext	COND_TX_COPYING, tx_copy_wait40
+IFDEF HDRDLY
+/* HDRDLY (test-only, item 33, 2026-12-24): HDRDLY us more after COND_TX_COPYING clears before the header copy is read: on the chip the
+ * copy lands later than that (HWCHOLATE: saved words wrong without a delay, right with 4 us); the PHY control words (10-12) and the PLCP
+ * (13-15) are the copy's last words, so without it an HT frame after a legacy one would get the previous frame's PHY control */
+	or	SPR_TSF_WORD0, 0x000, T0
+hdrdly_w:
+	sub	SPR_TSF_WORD0, T0, TMP
+	jl	TMP, HDRDLY, hdrdly_w
+ENDIF
 	or	[TXH40_W_SEQ, off0], 0x000, TX_STATUS_SEQ
 	sr	TX_STATUS_SEQ, 4, TX_STATUS_SEQ
 	jzx	0, TXH40_ASEQ, [TXH40_W_MACLO, off0], 0x000, tx_seq40
@@ -2897,6 +2951,7 @@ tx_seq40:
 	mov	0x0FC0, spr20b
 	mov	0, spr20c
 	mov	0, spr20d
+/* NOEARLYCTL (test-only, item 33): 784.2 writes no TXE0_CTL here (vchip: its first is 0x4C1D at the hand-over) */
 	mov	TXE0_CTL_IDLE, SPR_TXE0_CTL
 	mov	2, SPR_IFS_BKOFFDELAY
 	or	TX_FIFO, 0x000, SPR_TXE0_SELECT
@@ -2969,7 +3024,11 @@ ENDIF
 dbg_pr2_d:
 ENDIF
 	jne	TX_STATE, TX_WAIT_MEDIUM, idle
+IF DEFINED(AMPDUSEQ42) || !DEFINED(NOAMPATH40)
+/* NOAMPATH40 (2026-12-29): a build without the A-MPDU path (no AMPDUSEQ42) sends a frame with MAC_AMPDU as any other; it took the
+ * half-built A-MPDU path and nothing arrived (ac56bis: release + host block ack session 0 pings, with MAC_AMPDU masked 78-100) */
 	jnzx	0, TXH40_AMPDU, [TXH40_W_MACLO, off0], 0x000, tx_ampdu_now40
+ENDIF
 	mov	FIFOCTL1_RX_SUSPEND, SPR_RXE_FIFOCTL1
 	mov	0, SPR_RXE_FIFOCTL1
 	mov	WEP_CTL_TX40_A, SPR_WEP_CTL
@@ -2982,6 +3041,45 @@ ENDIF
 	mov	0x4400, TMP
 	or	TX_FIFO, TMP, SPR_BMC_CMD
 	mov	TXE0_CTL_IDLE, SPR_TXE0_CTL
+IFDEF PLCPAQM
+/* PLCPAQM (test-only, item 33, 2026-12-25): what 784.2 writes per frame in the vchip (htsend3) and ours never does: SPR 0x220 = 4,
+ * 0x221 = PLCP word 0, 0x222 = PLCP word 1, 0x223 = the PSDU length (PLCP bytes 1-2: 0x008A for the 134-byte frame, 0x0052 for 78),
+ * 0x220 = 5. On the chip 784.2 then holds SPR 0x423 = the PSDU length and 0x429 = the data-symbol count (b1bmtx2 / b1s423);
+ * ours leaves 0x423 = 0, 0x429 = 0x000B. PLCPAQM1E3 also sets SPR 0x1E3 to the length, as 784.2 does next */
+	mov	4, TMP
+	or	TMP, 0x000, spr220
+	or	[TXH40_W_PLCP, off0], 0x000, spr221
+	or	[TXH40_W_PLCP1, off0], 0x000, spr222
+	srx	7, 8, [TXH40_W_PLCP, off0], 0x000, T0
+	srx	7, 0, [TXH40_W_PLCP1, off0], 0x000, TMP
+	sl	TMP, 8, TMP
+	or	TMP, T0, spr223
+	mov	5, TMP
+	or	TMP, 0x000, spr220
+IFDEF LSIG321
+/* LSIG321 (test-only, item 33, 2026-12-25): on the chip, during 784.2's HT flood, SPR 0x321 holds 0x9BAB, and 0 at 11a and under ours
+ * at any rate (ac56spr3). 0x9BAB = rate 0xB (6 Mbit/s) | 1245 << 5, the L-SIG of an HT-mixed frame: LENGTH = 3 * ((TXTIME - 20) / 4) - 3
+ * for the frame's 1684 us (MCS 0 SGI, 1482 bytes; the time the 0x220 block leaves in SPR 0x225). Ours never writes it, so our HT frames
+ * go out with an L-SIG of 0. Here, for HT/VHT frames (PHY control word 0 bits 1:0 >= 2), 0x321 = 0x000B | LENGTH << 5, 0x322 = 0 */
+	srx	1, 0, [TXH40_W_PHYCTL0, off0], 0x000, TMP
+	jl	TMP, 2, lsig321_skip
+	or	spr225, 0x000, T0
+	or	spr225, 0x000, T0
+	add	T0, 3, T0
+	sub	T0, 20, T0
+	sr	T0, 2, T0
+	add	T0, T0, TMP
+	add	TMP, T0, TMP
+	sub	TMP, 3, TMP
+	sl	TMP, 5, TMP
+	or	TMP, 0x00B, TMP
+	or	TMP, 0x000, spr321
+	mov	0, TMP
+	or	TMP, 0x000, spr322
+lsig321_sigb:
+lsig321_skip:
+ENDIF
+ENDIF
 	or	[TXH40_W_PLCP, off0], 0x000, SPR_TXPLCP_A
 	or	[TXH40_W_PLCP1, off0], 0x000, SPR_TXPLCP_B
 	or	[TXH40_W_PLCP2, off0], 0x000, spr325
@@ -3006,6 +3104,15 @@ ELSE
 ENDIF
 	mov	0, spr0e6
 	mov	0x1000, spr0c6
+IF (DEFINED(RETRY40) || DEFINED(DEBUGRETRY40)) && !DEFINED(NORETRYFC)
+/* A retransmission carries the Retry bit (frame control bit 11, TME word 6 under mask 0x0800 with WM0 bit 6, as vchip has
+ * 832.127 set it): without it the station could not drop a copy it already had (B1 b1rl: 1-19 duplicate echo replies per
+ * 295 pings with RETRY40, none without retries or under 784.2). TX_TRIES counts this frame's earlier sends */
+	je	TX_TRIES, 0x000, rfc_first
+	mov	0x0800, spr0e6
+	mov	0x1800, spr0c6
+rfc_first:
+ENDIF
 	mov	0x00C0, SPR_TXE0_WM0
 	mov	WEP_CTL_TX40, SPR_WEP_CTL
 	mov	0, SPR_TSF_Random
@@ -3019,14 +3126,29 @@ tx_ampdu_now40:
 	or	TX_N, 0x000, TMP
 tx_mpdu40:
 	mov	MPDU_GO, SPR_MPDU_GO
+IF DEFINED(HWCMPDUTMO)
+/* HWCMPDUTMO (test-only, item 33): the MPDU_GO wait bounded (200 us; timeouts counted in SHM 0x02FC) instead of hanging the PSM;
+ * the elapsed time in R_TXT, not R_WIN, which the default rev 42 flags keep state in */
+	or	SPR_TSF_WORD0, 0x000, T0
+tx_mpdu_wait40:
+	je	SPR_MPDU_GO, 0x000, tx_mpdu_wd
+	sub	SPR_TSF_WORD0, T0, R_TXT
+	jl	R_TXT, 200, tx_mpdu_wait40
+	add	[0x02FC], 1, [0x02FC]
+tx_mpdu_wd:
+ELSE
 tx_mpdu_wait40:
 	jne	SPR_MPDU_GO, 0x000, tx_mpdu_wait40
+ENDIF
 	mov	TXSERIAL_GO, SPR_TXSERIAL_CTL
 	sub	TMP, 1, TMP
 	jne	TMP, 0x000, tx_mpdu40
 	add	TX_TRIES, 1, TX_TRIES
 	count(CNT_TXALLFRM)
 	mov	TX_SENDING, TX_STATE
+IFDEF SENDWD40
+	or	SPR_TSF_WORD0, 0x000, [0x02F7]
+ENDIF
 	jext	COND_TRUE, idle
 
 /* Waiting for the ACK or Block Ack, or the response timeout: the hardware
@@ -3047,6 +3169,19 @@ ELSE
 ENDIF
 tx_ack_timeout40:
 	count(CNT_RXRSPTMOUT)
+IF DEFINED(DEBUGRETRY40) || DEFINED(RETRY40)
+/* No ACK and fewer tries than the short retry limit (RETRY40: r6, which b43_set_retry_limits() writes, 7 by default;
+ * DEBUGRETRY40, test-only: a constant): the same frame (not consumed, still the AQM's handed-over one) contends again
+ * instead of being reported. Without it ours never retried from corerev 40 (the PC got 13 of the AP's 30 echo
+ * replies); on the RT-AC56U 2 / 4 / 8 tries left 2.7-4.6 / 2.1-2.4 / 1.1-1.5 % of the AP's frames failed against
+ * 20 % with none (ac56rtr3, ac56rcnt 2026-12-28). DEBUGRETRY40 also counts the retries in 0x0BE4 */
+	jge	TX_TRIES, SHORT_RETRY_LIMIT, dbg_r40_rep
+	mov	0, SPR_TXE0_CTL
+	mov	TXE0_CTL_QUEUED40, SPR_TXE0_CTL
+	mov	TX_WAIT_MEDIUM, TX_STATE
+	jext	COND_TRUE, idle
+dbg_r40_rep:
+ENDIF
 
 /* The response to the AQM (the MPDUs it acknowledged, then all done with),
  * then the TX status packages. */
@@ -3091,9 +3226,29 @@ ENDIF
 	mov	0, SPR_TX_STATUS1
 	mov	0, SPR_TX_STATUS1
 	mov	0, SPR_TX_STATUS1
+IFDEF STATTRIES
+/* STATTRIES (test-only, item 33 rate gap): word 2 bits 7:0 the attempts at rate block 0 (TX_TRIES) and bits 15:8 the acknowledged
+ * MPDU, as b43_txstatus_read_ac() reads them (frame_count = rate_tries[0]); ours pushed 0, so mac80211 got an ACK with no attempt at
+ * any rate and minstrel kept the link at MCS 0 (b1rc: auto rate ends at MCS 0, b1rcm: fixed MCS 7 / 15 carry 2-18k frames per flood) */
+	orx	0, 8, TX_ACKED, TX_TRIES, SPR_TX_STATUS1
+ELSE
 	mov	0, SPR_TX_STATUS1
+ENDIF
 	mov	0, SPR_TX_STATUS1
+IFDEF STATBA40
+/* STATBA40 (2026-12-29): word 1 = the sequence number word 5's bitmap starts at: the Block Ack's SSN after a Block Ack, the frame's
+ * own number otherwise. b43-next takes an MPDU of a TX block ack session as acked only by its bit in words 5-6 counted from word 1
+ * (b43_txstatus_mpdu_acked()); 784.2 posts SSN + bitmap for every such status (b1rawst: 0x8703 / 0x7F, 0x8C03 / 0xFFF, 0x8103 / 1) */
+	je	TX_ACKED, 0x000, stba_s
+	je	TX_BA, 0x000, stba_s
+	or	BA_SSN, 0x000, SPR_TX_STATUS1
+	jext	COND_TRUE, stba_sd
+stba_s:
 	or	TX_STATUS_SEQ, 0x000, SPR_TX_STATUS1
+stba_sd:
+ELSE
+	or	TX_STATUS_SEQ, 0x000, SPR_TX_STATUS1
+ENDIF
 	or	[TXH40_W_COOKIE, off0], 0x000, SPR_TX_STATUS1
 	mov	0, SPR_TX_STATUS0
 	srx	6, 0, SPR_AQM_CONSCNT, 0x000, TMP
@@ -3102,12 +3257,38 @@ ENDIF
 	orx	0, 15, TX_ACKED, TMP, SPR_TX_STATUS1
 	mov	STATUS40_PKG2, SPR_TX_STATUS0
 	or	SPR_TSF_WORD0, 0x000, SPR_TX_STATUS1
+IFDEF STATBA40
+/* STATBA40: the second package's words 6 and 5 (slots 5-2) the block ack bitmap from word 1's number, word 4 = 1 (784.2: 00000001
+ * <bitmap>; ours wrote 00010001 0 0, so every acked MPDU of a session counted lost and was sent again). The slots go downwards. */
+	je	TX_ACKED, 0x000, stba_0
+	je	TX_BA, 0x000, stba_1
+	or	BA_BM3, 0x000, SPR_TX_STATUS1
+	or	BA_BM2, 0x000, SPR_TX_STATUS1
+	or	BA_BM1, 0x000, SPR_TX_STATUS1
+	or	BA_BM0, 0x000, SPR_TX_STATUS1
+	jext	COND_TRUE, stba_w4
+stba_1:
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	1, SPR_TX_STATUS1
+	jext	COND_TRUE, stba_w4
+stba_0:
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+	mov	0, SPR_TX_STATUS1
+stba_w4:
+	mov	0, SPR_TX_STATUS1
+	mov	1, SPR_TX_STATUS1
+ELSE
 	mov	0, SPR_TX_STATUS1
 	mov	0, SPR_TX_STATUS1
 	mov	0, SPR_TX_STATUS1
 	mov	0, SPR_TX_STATUS1
 	mov	1, SPR_TX_STATUS1
 	mov	1, SPR_TX_STATUS1
+ENDIF
 	mov	TX_IDLE, TX_STATE
 	jext	COND_TRUE, idle
 ENDIF
