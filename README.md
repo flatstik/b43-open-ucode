@@ -55,7 +55,9 @@ The same change on a hardware-CCMP test build came through 3 of 3 at full rate.
 ## Known issues
 
 - A retransmission goes out without the Retry bit. A station with a block ack session drops the copy by its sequence number. One without a session keeps it: a capture under a UDP flood saw 214-248 such copies in 16 s. A fix that sets the bit is in testing; with it the B1 had out-of-order TX status resets (8 in 4 runs, none without).
-- No A-MPDU TX: the frames of a session go out one at a time. Our own aggregation still fails on the air.
+- No A-MPDU TX: the frames of a session go out one at a time. Our own aggregation still fails on the air. This costs the download whenever the same station also uploads: the station sends aggregates, we send one frame each time we get the channel.
+  - RT-AC56U, a PC downloading and uploading TCP at once, 120 s, 4 sessions each: this release 1.7-4.7 Mbit/s down and 34-39 up; 784.2 26-31 down and 22-28 up.
+  - A download alone is not affected the same way.
 - b43-next logs "PHY transmission error" warnings, about 60-130 per 5-minute flood; 784.2 has none. Traffic goes on.
 - With software CCMP this build is limited to about 40 Mbit/s up on VHT80 (784.2: about 44).
 - Hardware CCMP works only in test builds, not in this release.
