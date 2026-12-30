@@ -109,10 +109,13 @@ ph_gpr(){
 		l="G $(up)"; for g in $(seq 0 63); do l="$l $(shm 0x0002 $g)"; done; echo "$l"
 	done
 }
-# hdr: the TX header copy the open ucode keeps (SHM 0x056C-0x057D) + TX engine words, 10 samples
+# hdr: the TX header copies in shared memory, 18 words each: the open ucode's (word 0x0532) and 784.2's (word 0x056C);
+# the other one holds whatever was there before. Then the TX engine words. 10 samples
 ph_hdr(){
 	for k in $(seq 1 10); do
-		l="H $(up)"; for w in $(seq $((0x056C)) $((0x057D))); do l="$l $(shm 0x0001 $((w * 2)))"; done
+		l="H $(up) open"; for w in $(seq $((0x0532)) $((0x0543))); do l="$l $(shm 0x0001 $((w * 2)))"; done
+		l="$l | 784"; for w in $(seq $((0x056C)) $((0x057D))); do l="$l $(shm 0x0001 $((w * 2)))"; done
+		l="$l |"
 		for m in 0x500 0x50C 0x50E 0x514 0x516 0x548 0x568 0x838; do l="$l $m=$(mmio $m)"; done
 		echo "$l"; pause 0.3
 	done
