@@ -73,6 +73,44 @@ Steps:
 1. Put `ucode42.fw` (or `ucode30.fw` as `ucode30_mimo.fw`) and those initvals together in `/lib/firmware/b43-open/`.
 2. Load b43-next with `fwpostfix=-open nohwcrypt=1`.
 
+## Traces from your board
+
+The ucode is fitted to what the hardware does under Broadcom's 784.2, and so far only on two boards (RT-AC56U, RT-AC66U B1). Traces from other boards show where they differ. `tools/b43-trace.sh` takes them on the router. It only reads registers through the driver's debugfs: it never reads the ucode memory or the key table.
+
+You need:
+- b43-next built with `CONFIG_B43_NEXT_DEBUG`, so that `mmio16read` and `shm16read` are in debugfs;
+- `iw`;
+- a client on the router's AP that can download, for example with iperf3.
+
+Run it once with 784.2 and once with the open ucode (`fwpostfix=-open nohwcrypt=1`), on the same channel and with the same client:
+
+```
+scp -O tools/b43-trace.sh root@router:/tmp/
+ssh root@router sh /tmp/b43-trace.sh          # 5 GHz radio; -b 2 for 2.4 GHz, -p phyN to pick one
+```
+
+The script runs three stages, one phase after another:
+- **idle:** with no traffic, a full matrix of the core's registers (SPR 0x000-0x2FF), the 64 PSM registers and the TX header samples;
+- **load:** when the script asks, start a download on the client (`iperf3 -c <router> -R -t 60`). It waits until it sees the traffic, then takes the same reads again;
+- **after:** once the download has stopped, the matrix and the samples again.
+
+With a trace build of the module (debugfs `latchregs` and `pdtrace`), it also takes coherent latch rows about 12 µs apart: the TX engine when a frame is queued, the AQM and TX engine blocks at template reads, and the PSM registers. Without those files it skips them. `-h` lists the options. The phases are listed at the top of the script, so you can add or drop some there.
+
+The result is `/tmp/b43-trace-<phy>-<label>-<time>.tar.gz`. MAC addresses are replaced before packing, but still read the files before posting them.
+
+**Send the traces to [aleferri/b43-next-traces](https://github.com/aleferri/b43-next-traces).** There are two ways, whichever is easier for you:
+
+1. **Open a pull request yourself.** Put the files, unpacked, under `<chip>-rev<N>/<board>/traces/<name>/`, for example `bcm4352-rev3/rt-ac56u/traces/b43trace-ch36-20261230/`. The script prints the directory for your board. Add a `README.md` there with the details below.
+2. **Open an issue** in [the traces repository's issues](https://github.com/aleferri/b43-next-traces/issues), attach the archives, and write the details below in it. We will make the pull request from it.
+
+Either way, tell us in the traces repository's issues, so that we see the traces and can ask about them. The details we need:
+- **Board:** the model and hardware revision, as on its label (for example RT-AC66U B1, H/W ver. A1), and the OpenWrt version or commit. `board.txt` in the archive has the chips, the kernel and the radio's bands, so you don't need to copy those.
+- **Driver:** the b43-next commit, and any module options (`fwpostfix`, `nohwcrypt`, ...).
+- **Ucode:** 784.2 or the open ucode; for the open ucode, the md5 of the `ucode*.fw` file. One archive for each.
+- **Radio:** band, channel and width (for example 5 GHz, ch 36, HT20), and the AP's encryption.
+- **Client:** what it is (laptop with its Wi-Fi card, phone, router as a station), how far away, and the traffic (the iperf3 command and the Mbit/s it got).
+- **Anything odd:** a download that stops, warnings in the log, a radio that drops. Say when in the run it happened.
+
 ## Build
 
 The source is in the syntax of Alessio Ferri's macro assembler (`b43-masm`, aleferri/b43-tools `macroassembler/`):
