@@ -62,6 +62,9 @@ The same change on a hardware-CCMP test build came through 3 of 3 at full rate.
 - With software CCMP this build is limited to about 40 Mbit/s up on VHT80 (784.2: about 44).
 - Hardware CCMP works only in test builds, not in this release.
 - Now and then a session stops receiving: frames pile up in the RX FIFO, the RX DMA stops moving them, and the PC's upload no longer reaches the router while some pings still get through. It hits builds with and without this release's TX change: in our soaks 5 of 29 sessions of this build, while builds without the change lost about as many sessions to the TX stall instead. 784.2 never does. This is being researched (b43-next#18).
+- **2.4 GHz (`ucode30`, BCM43217): downloads stall for good inside b43-next's TX block ack sessions.** This file predates the 2026-12-28 block ack fixes, which went into `ucode42` only.
+  - RT-AC56U, channel 1, PC TCP downloads of 55 s on a current b43-next build with our debug tracing: 3 of 10 stopped after 6-41 s and never recovered. The others ran at 12-16 Mbit/s; 784.2 ran at 32-34 Mbit/s in every run.
+  - At the stop the AP sends nothing more to the station (its TX counter freezes, no retries, no failures) but keeps receiving. Half a second before, b43-next logs "A-MPDU TX status for slot N, not M".
 
 ## Use
 
