@@ -66,7 +66,7 @@ The same change on a hardware-CCMP test build came through 3 of 3 at full rate.
   - 0 of 16 joins at VHT80 (channels 48 and 149), across this release and the 2026-12-15 and 2026-12-13 ones, on our debug build and on plain main;
   - 4 of 4 at HT20 on the same channels;
   - 784.2 on the same driver joins at VHT80 and runs at 210-214 Mbit/s.
-  The VHT80 soak in "What works" ran on an older b43-next. Use HT20 with this release (HT40 is untested).
+  The VHT80 soak in "What works" ran on an older b43-next. Use HT20 or HT40 with this release: at HT40 on channel 149 the PC joined 2 of 2 times, at 21-29 Mbit/s (784.2 78-83).
 - **2.4 GHz (`ucode30`, BCM43217): downloads stall for good inside b43-next's TX block ack sessions.** This file predates the 2026-12-28 block ack fixes, which went into `ucode42` only.
   - RT-AC56U, channel 1, PC TCP downloads of 55 s on a current b43-next build with our debug tracing: 3 of 10 stopped after 6-41 s and never recovered. The others ran at 12-16 Mbit/s; 784.2 ran at 32-34 Mbit/s in every run.
   - At the stop the AP sends nothing more to the station (its TX counter freezes, no retries, no failures) but keeps receiving. Half a second before, b43-next logs "A-MPDU TX status for slot N, not M".
