@@ -65,6 +65,8 @@ The same change on a hardware-CCMP test build came through 3 of 3 at full rate.
 - **2.4 GHz (`ucode30`, BCM43217): downloads stall for good inside b43-next's TX block ack sessions.** This file predates the 2026-12-28 block ack fixes, which went into `ucode42` only.
   - RT-AC56U, channel 1, PC TCP downloads of 55 s on a current b43-next build with our debug tracing: 3 of 10 stopped after 6-41 s and never recovered. The others ran at 12-16 Mbit/s; 784.2 ran at 32-34 Mbit/s in every run.
   - At the stop the AP sends nothing more to the station (its TX counter freezes, no retries, no failures) but keeps receiving. Half a second before, b43-next logs "A-MPDU TX status for slot N, not M".
+  - Workaround: assemble `ucode30` with `-DOPENCAPNOAMPDU`. The file then tells b43-next it sends no A-MPDU, and the driver opens no TX block ack session. In 4 runs this gave a steady 8.0-8.5 Mbit/s with no stall.
+  - This needs a b43-next with aleferri/b43-next#188 (2026-12-28 or later). An older driver rejects such a file as a format error.
 
 ## Use
 
