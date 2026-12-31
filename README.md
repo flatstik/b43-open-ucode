@@ -14,7 +14,7 @@ An open, clean-room D11 microcode for Broadcom 802.11 MACs under the Linux [b43-
 ## What works
 
 - Beacons, probe responses, ACKs and association in AP mode.
-- Legacy, HT and VHT single frames.
+- Legacy, HT and VHT single frames at 20 MHz. At 80 MHz a station cannot join, see the known issues.
 - A-MPDU reception with Block Ack.
 - WPA2 with software CCMP (`nohwcrypt=1`).
 - TX block ack sessions as b43-next opens them (frames go out one at a time), with retries.
@@ -62,6 +62,11 @@ The same change on a hardware-CCMP test build came through 3 of 3 at full rate.
 - With software CCMP this build is limited to about 40 Mbit/s up on VHT80 (784.2: about 44).
 - Hardware CCMP works only in test builds, not in this release.
 - Now and then a session stops receiving: frames pile up in the RX FIFO, the RX DMA stops moving them, and the PC's upload no longer reaches the router while some pings still get through. It hits builds with and without this release's TX change: in our soaks 5 of 29 sessions of this build, while builds without the change lost about as many sessions to the TX stall instead. 784.2 never does. This is being researched (b43-next#18).
+- **80 MHz (VHT80): a station cannot join** on current b43-next. RT-AC56U, a PC station:
+  - 0 of 16 joins at VHT80 (channels 48 and 149), across this release and the 2026-12-15 and 2026-12-13 ones, on our debug build and on plain main;
+  - 4 of 4 at HT20 on the same channels;
+  - 784.2 on the same driver joins at VHT80 and runs at 210-214 Mbit/s.
+  The VHT80 soak in "What works" ran on an older b43-next. Use HT20 or HT40 with this release.
 - **2.4 GHz (`ucode30`, BCM43217): downloads stall for good inside b43-next's TX block ack sessions.** This file predates the 2026-12-28 block ack fixes, which went into `ucode42` only.
   - RT-AC56U, channel 1, PC TCP downloads of 55 s on a current b43-next build with our debug tracing: 3 of 10 stopped after 6-41 s and never recovered. The others ran at 12-16 Mbit/s; 784.2 ran at 32-34 Mbit/s in every run.
   - At the stop the AP sends nothing more to the station (its TX counter freezes, no retries, no failures) but keeps receiving. Half a second before, b43-next logs "A-MPDU TX status for slot N, not M".
