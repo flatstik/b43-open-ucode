@@ -45,7 +45,9 @@ IFNDEF NOACKWIN /* test-only: NOACKWIN leaves it out (the hardware response time
 DEBUGACKWIN	EQU 1
 ENDIF
 DEBUGFAULTREPORT	EQU 1
+IFNDEF NOMEDWD
 DEBUGMEDWD	EQU 1
+ENDIF
 DEBUGBIT2BOUND	EQU 1
 DEBUGLOOKUPBOUND	EQU 1
 DEBUGSTREAM42B	EQU 1
@@ -123,7 +125,19 @@ SENDWD40	EQU 1
 SENDWD40FLUSH	EQU 1
 PLCPAQM	EQU 1
 LSIG321	EQU 1
+IFNDEF HDRDLY
 HDRDLY	EQU 10
+ENDIF
+/*
+ * The background noise sample (2027-01-01, b43-next#18). NOISEMEAS answers the host's MACCMD BG_NOISE as 784.2 does in the
+ * virtual chip: the PHY's I/Q estimator (0x271 0x0020, 0x272 0x0200, start in 0x270 bit 0), the power I^2 + Q^2 per core at
+ * SHM 0x0308 / 0x030C / 0x0310, BG_NOISE cleared, NOISESAMPLE_OK raised. b43-next sets the CRS min-power thresholds from it;
+ * without it they stayed at their lowest (PHY 0x321-0x336 low byte 0x2D at 80 MHz, 784.2 0x3B / 0x40). Release against
+ * release + NOISEMEAS, ABBA: thresholds from real samples on both chips (80 MHz 0x3B-0x40, 20 MHz 0x3D-0x43, against the
+ * default 0x2D / 0x31); HT20 B1 30 of 30 pings in every arm, AC56U joins, 176 of 176 spaced pings and 24-25 Mbit/s either
+ * way; the same warnings (full dmesg: 8 against 9 lines).
+ */
+NOISEMEAS	EQU 1
 IFNDEF DEBUGSTREAM42V
 DEBUGSTREAM42V	EQU 0
 ENDIF

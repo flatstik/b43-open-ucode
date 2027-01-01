@@ -345,6 +345,9 @@ BMC_UPDATE_BA	EQU 0x0080 /* with the go bit, set by orx */
 BMC_GO_BIT	EQU 15
 BMC_CONSUME_BIT	EQU 8
 BMC_UPDATE_BA_BIT	EQU 7
+EVT MACRO id
+	EXITM <>
+	ENDM
 TXH40_COPY	EQU 36 /* header bytes to shared memory: through rate block 0's PLCP */
 TXH40_COPYREQ	EQU 0x8100 /* BMCReadReq: the next frame to hand over, from its start */
 TXH40_BYTES	EQU 0x007C /* the TX header after the offload header (b43_txhdr_ac) */
@@ -468,6 +471,9 @@ TX_STATUS_SEQ	EQU r34
 BCN_TPL	EQU r35 /* the template in use: 0 or 1 */
 BCN_STATE	EQU r36 /* 0 none, 1 waiting for the medium, 2 sending */
 R_AUXT	EQU r46 /* test-only */
+VCNT MACRO w, l
+	EXITM <>
+	ENDM
 R_TXT	EQU r47 /* test-only */
 R_WIN	EQU r48 /* test-only */
 R_R6	EQU r49 /* test-only */
@@ -773,6 +779,83 @@ idle_conds:
 /* both templates valid: the newer one goes in use, the other is freed */
 	and	SPR_MAC_CMD, 0x003, TMP
 	je	TMP, 0x003, bcn_swap
+IF DEFINED(NOISEMEAS) && COREREV >= 40
+/* NOISEMEAS (2027-01-01): the background noise sample the host asks for with MACCMD BG_NOISE (bit 4), as 784.2 answers it in the vchip
+ * (xp/vnoise4.py, bus and SHM stores only): the PHY's I/Q estimator (0x271 = 0x0020, 0x272 = 0x0200, start 0x270 bit 0, polled until
+ * clear), per core the power I^2 + Q^2 as 32 bits (0x?C2 + 0x?C4 low, 0x?C3 + 0x?C5 high) into SHM words 0x0184 / 0x0186 / 0x0188
+ * (bytes 0x0308 / 0x030C / 0x0310, the window the driver's CRS min-power code reads), then BG_NOISE cleared and NOISESAMPLE_OK raised.
+ * Without it the host's CRS thresholds stay at their lowest (chip: 0x321-0x336 low byte 0x2D under ours, 0x40 / 0x3B under 784.2). */
+	jzx	0, 4, SPR_MAC_CMD, 0x000, nm_d
+	mov	0x0020, SPR_Ext_IHR_Data
+	mov	0x4271, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	mov	0x0200, SPR_Ext_IHR_Data
+	mov	0x4272, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	mov	0x0001, SPR_Ext_IHR_Data
+	mov	0x4270, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	or	SPR_TSF_WORD0, 0x000, R_AUXT
+nm_w:
+	mov	0x6270, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	jzx	0, 0, SPR_Ext_IHR_Data, 0x000, nm_r
+	sub	SPR_TSF_WORD0, R_AUXT, TMP
+	jl	TMP, 1000, nm_w
+	jext	COND_TRUE, nm_f
+nm_r:
+	mov	0x66c2, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	or	SPR_Ext_IHR_Data, 0x000, [0x0184]
+	mov	0x66c3, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	or	SPR_Ext_IHR_Data, 0x000, [0x0185]
+	mov	0x66c4, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	add	[0x0184], SPR_Ext_IHR_Data, [0x0184]
+	jge	[0x0184], SPR_Ext_IHR_Data, nm_c184
+	add	[0x0185], 1, [0x0185]
+nm_c184:
+	mov	0x66c5, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	add	[0x0185], SPR_Ext_IHR_Data, [0x0185]
+	mov	0x68c2, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	or	SPR_Ext_IHR_Data, 0x000, [0x0186]
+	mov	0x68c3, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	or	SPR_Ext_IHR_Data, 0x000, [0x0187]
+	mov	0x68c4, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	add	[0x0186], SPR_Ext_IHR_Data, [0x0186]
+	jge	[0x0186], SPR_Ext_IHR_Data, nm_c186
+	add	[0x0187], 1, [0x0187]
+nm_c186:
+	mov	0x68c5, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	add	[0x0187], SPR_Ext_IHR_Data, [0x0187]
+	mov	0x6ac2, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	or	SPR_Ext_IHR_Data, 0x000, [0x0188]
+	mov	0x6ac3, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	or	SPR_Ext_IHR_Data, 0x000, [0x0189]
+	mov	0x6ac4, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	add	[0x0188], SPR_Ext_IHR_Data, [0x0188]
+	jge	[0x0188], SPR_Ext_IHR_Data, nm_c188
+	add	[0x0189], 1, [0x0189]
+nm_c188:
+	mov	0x6ac5, SPR_Ext_IHR_Address
+	calls	phy40_wait
+	add	[0x0189], SPR_Ext_IHR_Data, [0x0189]
+	mov	0x0004, TMP
+	or	TMP, 0x000, SPR_MAC_IRQHI
+nm_f:
+	mov	0x0010, TMP
+	or	TMP, 0x000, SPR_MAC_CMD
+nm_d:
+ENDIF
 	extcond_eoi_only(COND_TX_POWER)
 	extcond_eoi_only(COND_TX_UNDERFLOW)
 /* the events 784.2 acknowledges on every pass (spec/tx.md) */
@@ -808,7 +891,8 @@ IFDEF DEBUGMEDWD
 	jne	TMP, 0x000, dbg_mw_go
 	sub	SPR_TSF_WORD0, [0x0BB8], TMP
 	or	TMP, 0x000, R_WIN
-	mov	10000, TMP
+MEDWDUS	EQU 10000 /* MEDWDUS (test-only, 2026-12-30): the re-arm delay in us, for the contention-gate timing test */
+	mov	MEDWDUS, TMP
 	jl	R_WIN, TMP, dbg_mw_d
 dbg_mw_go:
 	add	[0x0BCA], 1, [0x0BCA]
@@ -1358,6 +1442,7 @@ ENDIF
 	jne	TMP, 0x002, rx_ba42_no
 	jzx	0, 11, [0x078E], 0x000, rx_ba42_no
 rx_ba42_new:
+	EVT(3)
 	mov	0xFFF0, TMP
 	and	[(FR_FC + 11), off1], TMP, [AM42_SSC]
 IF DEFINED(AGG42BAD) || DEFINED(AGG42SKIP) || DEFINED(BADCONT42)
@@ -1407,6 +1492,7 @@ ENDIF
 	and	[(FR_FC + 12), off1], 0x00F, [AM42_TID]
 	mov	BA_FC, RESP_FC
 rx_ba42_no:
+	EVT(4)
 ENDIF
 	mov	0, RESP_DUR
 	calls	send_response
@@ -2306,6 +2392,7 @@ phy40_wait_d:
 ENDIF
 
 tx_done:
+	EVT(6)
 	HWCREC_EV(4)
 	RXOVL(0)
 	EV0D(7)
@@ -2319,6 +2406,8 @@ ENDIF
 /* before corerev 40 TXE0_CTL is left alone here: COND_TX_DONE comes while the
  * frame still leaves the PHY (spec/tx.md) */
 IF COREREV >= 40 && !DEFINED(DEBUGKEEPCTL)
+/* NOCLR0 (test-only, 2027-01-01, advisor) skips this: 784.2 never writes TXE0_CTL at a TX_DONE (vchip), its engine idles at 0x4992
+ * after the hardware clears the arm bit; ours zeroed it, and under ours TXE0_STATUS bit 5 appears at AP start (b1l5e), never under 784.2 */
 	mov	0, SPR_TXE0_CTL
 ENDIF
 IF COREREV >= 40
@@ -3123,6 +3212,7 @@ ENDIF
 	mov	TX_SENDING, TX_STATE
 	jext	COND_TRUE, idle
 tx_ampdu_now40:
+	EVT(1)
 	or	TX_N, 0x000, TMP
 tx_mpdu40:
 	mov	MPDU_GO, SPR_MPDU_GO
@@ -3168,6 +3258,7 @@ ELSE
 	jext	COND_TRUE, idle_nap
 ENDIF
 tx_ack_timeout40:
+	VCNT(0x0EE3, vcnt_at)
 	count(CNT_RXRSPTMOUT)
 IF DEFINED(DEBUGRETRY40) || DEFINED(RETRY40)
 /* No ACK and fewer tries than the short retry limit (RETRY40: r6, which b43_set_retry_limits() writes, 7 by default;
@@ -3186,6 +3277,7 @@ ENDIF
 /* The response to the AQM (the MPDUs it acknowledged, then all done with),
  * then the TX status packages. */
 tx_report40:
+	VCNT(0x0EE6, vcnt_rp)
 	HWCREC_EV(10)
 	je	TX_ACKED, 0x000, tx_consume40
 	je	TX_BA, 0x000, tx_ack_bitmap40
@@ -3205,6 +3297,7 @@ tx_ack_bitmap40:
 	mov	0, SPR_AQM_REFSN
 tx_update_ba40:
 	orx	0, BMC_GO_BIT, 0x001, TX_FIFO, TMP
+	EVT(7)
 	orx	0, BMC_UPDATE_BA_BIT, 0x001, TMP, SPR_BMC_CMD
 tx_consume40:
 IFDEF DEBUGBMCWAIT
@@ -3249,6 +3342,7 @@ stba_sd:
 ELSE
 	or	TX_STATUS_SEQ, 0x000, SPR_TX_STATUS1
 ENDIF
+	EVT(2)
 	or	[TXH40_W_COOKIE, off0], 0x000, SPR_TX_STATUS1
 	mov	0, SPR_TX_STATUS0
 	srx	6, 0, SPR_AQM_CONSCNT, 0x000, TMP

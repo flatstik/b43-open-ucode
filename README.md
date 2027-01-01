@@ -8,7 +8,7 @@ An open, clean-room D11 microcode for Broadcom 802.11 MACs under the Linux [b43-
 
 | file | core | chip, as tested | instructions | md5 |
 |---|---|---|---|---|
-| `firmware/ucode42.fw` | corerev 42 | BCM4352 (RT-AC56U 5 GHz), BCM4360 (RT-AC66U B1 5 GHz) | 1056 | `7bca31baf2cd8e6e3193eae19e285596` |
+| `firmware/ucode42.fw` | corerev 42 | BCM4352 (RT-AC56U 5 GHz), BCM4360 (RT-AC66U B1 5 GHz) | 1119 | `cde24cc999ec82c0f9a86754d505c229` |
 | `firmware/ucode30.fw` | corerev 30 | BCM43217 (RT-AC56U 2.4 GHz) | 828 | `58e74575ae408d50e147c140bb9c83fb` |
 
 ## What works
@@ -18,16 +18,27 @@ An open, clean-room D11 microcode for Broadcom 802.11 MACs under the Linux [b43-
 - A-MPDU reception with Block Ack.
 - WPA2 with software CCMP (`nohwcrypt=1`).
 - TX block ack sessions as b43-next opens them (frames go out one at a time), with retries.
+- The background noise sample b43-next asks for (corerev 42), from which it sets the receiver's CRS thresholds.
 
-**This release (2026-12-29) works with b43-next's TX block ack sessions.** Current b43-next main opens them with this ucode, and the release before passed no traffic in them: on the RT-AC66U B1 it sent 29 frames and answered none of 5 pings, in 4 of 4 runs. It had two faults:
+**This release (2027-01-01) answers b43-next's noise sample request.** b43-next asks the ucode for a background noise sample, then sets the receiver's CRS min-power thresholds from the power per chain the ucode leaves in shared memory. The release before ignored the request, so the thresholds stayed at their lowest. The ucode now runs the PHY's I/Q estimator and reports the power the way 784.2 does in the virtual chip.
+
+| | release before | this release | 784.2 |
+|---|---|---|---|
+| CRS threshold (PHY 0x321-0x336 low byte), 80 MHz, RT-AC56U / RT-AC66U B1 | 0x2D / 0x2D | 0x3B / 0x40 | 0x3B / 0x40 |
+| the same at 20 MHz | 0x31 / 0x31 | 0x3D-0x40 / 0x43 | |
+| HT20 traffic, interleaved with the release before | | the same: B1 30 of 30 pings in every run, RT-AC56U joins, 175-176 of 176 pings, 24-25 Mbit/s | |
+
+No new warnings in the kernel log. Everything else is as in the release before.
+
+**The 2026-12-29 release works with b43-next's TX block ack sessions.** Current b43-next main opens them with this ucode, and the release before passed no traffic in them: on the RT-AC66U B1 it sent 29 frames and answered none of 5 pings, in 4 of 4 runs. It had two faults:
 - A frame that b43-next marks for aggregation took an unfinished A-MPDU path and never arrived. It now goes out as a single frame.
 - The TX status left out the block ack bitmap. b43-next counts a frame of a session as delivered only by its bit there, so it saw every frame as lost and sent it again.
 
-This release also retries a frame that got no ACK, up to b43-next's short retry limit. Before, it reported the frame failed after one try.
+It also retried a frame that got no ACK, up to b43-next's short retry limit. Before, it reported the frame failed after one try.
 
 Plain b43-next main (52a5d759), interleaved runs against the release before and 784.2:
 
-| | release before | this release | 784.2 |
+| | release before | 2026-12-29 release | 784.2 |
 |---|---|---|---|
 | RT-AC66U B1, UDP flood: AP frames sent / failed | 29 / 10-11 | 132-232k / 0-18 | 172-179k / 0 |
 | RT-AC66U B1, pings after the flood | 0 of 5 | 5 of 5 (8 of 8 runs) | 5 of 5 |
